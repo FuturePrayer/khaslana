@@ -14,6 +14,10 @@ impl RepositoryView {
             self.last_error = Some(encode(feedback_messages::NOT_REPOSITORY, &[]).to_string());
             return;
         }
+        self.open_checked_repo(path);
+    }
+
+    pub(crate) fn open_checked_repo(&mut self, path: PathBuf) {
         // 记录最近打开时间，供仓库切换下拉排序。
         let _ = self.storage.upsert_recent_repo(&path);
         let tab_id = self.ensure_tab_for_path(path.clone());

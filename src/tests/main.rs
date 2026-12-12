@@ -448,11 +448,15 @@ fn settings_categories_include_about_with_unique_labels() {
         (SettingsCategory::Proxy, "网络代理"),
         (SettingsCategory::Ai, "AI 设置"),
         (SettingsCategory::ExternalMerge, "合并工具"),
+        (SettingsCategory::CodeIndex, "代码索引"),
         (SettingsCategory::Theme, "外观"),
+        #[cfg(windows)]
+        (SettingsCategory::SystemIntegration, "系统集成"),
         (SettingsCategory::Update, "更新设置"),
         (SettingsCategory::Shortcuts, "快捷键"),
         (SettingsCategory::About, "关于"),
     ];
+    assert_eq!(categories.map(|(category, _)| category), crate::settings_center::SETTINGS_CATEGORY_ORDER);
     let mut labels: Vec<&str> = categories.iter().map(|(_, label)| *label).collect();
     labels.sort_unstable();
     labels.dedup();

@@ -8,6 +8,21 @@ pub const INVALID_BRANCH_NAME: UiMessage = UiMessage::new("domain.invalid_branch
 pub const EMPTY_COMMIT_MESSAGE: UiMessage = UiMessage::new("domain.empty_commit_message", "提交信息不能为空", "Commit message cannot be empty");
 pub const EMPTY_COMMIT: UiMessage = UiMessage::new("domain.empty_commit", "没有暂存的变更，不能创建空提交", "No staged changes; cannot create an empty commit");
 pub const NO_REPOSITORY: UiMessage = UiMessage::new("domain.no_repository", "尚未打开仓库", "No repository is open");
+pub const DIRECTORY_GIT_METADATA_INVALID: UiMessage = UiMessage::new(
+    "domain.directory_git_metadata_invalid",
+    "无法读取目录 {path} 中的 Git 仓库信息。请检查仓库是否完整以及是否有访问权限。",
+    "Cannot read Git metadata in {path}. Check the repository integrity and your access permissions.",
+);
+pub const INIT_DIRECTORY_TOO_LONG: UiMessage = UiMessage::new(
+    "domain.init_directory_too_long",
+    "目录路径过长，无法在此初始化 Git 仓库。请使用较短的路径。",
+    "The folder path is too long to initialize a Git repository here. Choose a shorter path.",
+);
+pub const INIT_DIRECTORY_CHANGED: UiMessage = UiMessage::new(
+    "domain.init_directory_changed",
+    "所选目录 {path} 已变更。请重新选择要初始化的目录。",
+    "The selected directory {path} has changed. Select it again before initializing it.",
+);
 pub const OPERATION_CONFLICTS: UiMessage = UiMessage::new("domain.operation_conflicts", "操作产生冲突：{detail}", "The operation caused conflicts: {detail}");
 pub const WORKFLOW_CANCELLED: UiMessage = UiMessage::new("domain.workflow_cancelled", "工作流已取消", "Workflow cancelled");
 pub const FULL_FILE_TOO_LARGE: UiMessage = UiMessage::new("domain.full_file_too_large", "文件过大，无法显示全文视图", "The file is too large to display in full");
@@ -716,6 +731,9 @@ pub const ALL: &[UiMessage] = &[
     EMPTY_COMMIT_MESSAGE,
     EMPTY_COMMIT,
     NO_REPOSITORY,
+    DIRECTORY_GIT_METADATA_INVALID,
+    INIT_DIRECTORY_TOO_LONG,
+    INIT_DIRECTORY_CHANGED,
     OPERATION_CONFLICTS,
     WORKFLOW_CANCELLED,
     FULL_FILE_TOO_LARGE,
