@@ -37,6 +37,7 @@ mod config;
 mod conflicts;
 mod merge;
 mod office;
+mod open_directory;
 mod partial_stage;
 mod rebase;
 mod recovery;
@@ -60,6 +61,7 @@ pub use browse::BrowseRefKind;
 pub use checkout_carry::{CarryingCheckoutOutcome, CheckoutAttempt};
 pub use config::{GIT_CONFIG_KEYS, GitConfigItemState, GitConfigLevel, GitConfigScope, GitConfigSnapshot};
 pub use commit_trace::COMMIT_TRACE_OID_LIMIT;
+pub use open_directory::{DirectoryTarget, InitDirectory};
 pub use partial_stage::{LineSelection, SelectedDiffLine, SelectionSide};
 pub use search::CodeSearchMatch;
 

@@ -449,6 +449,19 @@ fn recent_repo_upsert_dedups_same_path() {
     assert_eq!(recent[0].0, PathBuf::from("C:/repo/a"));
 }
 
+#[cfg(windows)]
+#[test]
+fn explorer_open_and_git_snapshot_activation_share_one_recent_entry() {
+    let (_temp, storage) = temp_storage();
+    let selected = Path::new(r"D:\项目 & 示例\仓库");
+    storage.upsert_recent_repo(selected).unwrap();
+    storage.upsert_recent_repo(Path::new("D:/项目 & 示例/仓库/")).unwrap();
+
+    let recent = storage.load_recent_repos().unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].0.as_os_str(), selected.as_os_str());
+}
+
 // 最近仓库按最后打开时间倒序返回；跨秒 upsert 保证顺序确定。
 #[test]
 fn recent_repo_load_orders_by_last_opened_desc() {
