@@ -41,6 +41,21 @@ pub fn git_command(root: &Path) -> std::process::Command {
     cmd
 }
 
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn windows_path_length(path: &Path) -> usize {
+    let value = path.to_string_lossy();
+    if let Some(unc) = value.strip_prefix(r"\\?\UNC\") {
+        2 + unc.chars().count()
+    } else {
+        value
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&value)
+            .chars()
+            .count()
+    }
+}
+
 pub fn git(root: &Path, args: &[&str]) -> String {
     let output = git_command(root).args(args).output().unwrap();
     assert!(
@@ -127,7 +142,17 @@ pub fn long_metadata(root: &Path, format: &str) -> [std::path::PathBuf; 3] {
     );
     let meta = root.join("meta");
     fs::rename(sized(180).join("worktrees/common"), &meta).unwrap();
-    let native = |path: &Path| path.to_str().unwrap().replace('\\', "/");
+    let native = |path: &Path| {
+        let value = fs::canonicalize(path)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if let Some(unc) = value.strip_prefix("//?/UNC/") {
+            format!("//{unc}")
+        } else {
+            value.strip_prefix("//?/").unwrap_or(&value).to_owned()
+        }
+    };
     fs::write(common.join(".git"), format!("gitdir: {}\n", native(&meta))).unwrap();
     fs::write(meta.join("commondir"), format!("{}\n", native(&sized(180)))).unwrap();
 

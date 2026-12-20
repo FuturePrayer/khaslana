@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::git::{LineSelection, SelectedDiffLine, SelectionSide};
+#[cfg(windows)]
+use crate::git::test_support::git_test_support::windows_path_length;
 use crate::types::{RepoPath, domain_ui_resources as messages};
 
 fn contents(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -329,9 +331,11 @@ fn isolated_submodule_case(test: &str, operations: &[&str]) -> Option<(PathBuf, 
         assert!(failures.is_empty(), "{failures:#?}");
         return None;
     };
-    let cwd = PathBuf::from(std::env::var_os(CWD).unwrap());
+    let cwd = PathBuf::from(std::env::var_os(CWD).unwrap())
+        .canonicalize()
+        .unwrap();
     assert_eq!(
-        cwd.canonicalize().unwrap(),
+        cwd,
         std::env::current_dir().unwrap().canonicalize().unwrap()
     );
     assert_eq!(cwd.read_dir().unwrap().count(), 0);
@@ -380,20 +384,14 @@ fn sha256_operations_submodule_preflight() {
             let metadata = Path::new(".git/modules").join(name);
             for length in [168, 170, 167] {
                 let count = length
-                    - cwd
-                        .join("x")
-                        .join(&metadata)
-                        .to_str()
-                        .unwrap()
-                        .chars()
-                        .count()
+                    - windows_path_length(&cwd.join("x").join(&metadata))
                     + 1;
                 let moved = cwd.join("p".repeat(count));
                 fs::rename(path, &moved).unwrap();
                 path = moved;
                 let mut parent_repo = GitService::open_repository(&path).unwrap();
                 let target = path.join(&metadata);
-                assert_eq!(target.to_str().unwrap().chars().count(), length);
+                assert_eq!(windows_path_length(&target), length);
                 let before = contents(&path);
                 let result = service.update_submodules(&mut parent_repo);
                 let work = path.join(name);
