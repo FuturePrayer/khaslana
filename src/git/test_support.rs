@@ -17,6 +17,8 @@ pub(crate) mod git_test_support {
 
     use super::super::{GitService, parents, signature};
     pub use super::cli::{cli_init, git, git_command};
+    #[cfg(windows)]
+    pub use super::cli::windows_path_length;
     use crate::credentials::PromptCredentialProvider;
     use crate::git::NoopProgress;
 

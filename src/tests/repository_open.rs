@@ -76,7 +76,7 @@ fn sha256_core_open_actions_preserve_errors_before_recording_a_worktree(
     for length in [163, 186] {
         let short = root.join("short");
         init(&short, ObjectFormat::Sha1, false);
-        let length = length - root.to_string_lossy().chars().count() - 1;
+        let length = length - cli::windows_path_length(root) - 1;
         let long = root.join("长".repeat(length));
         fs::rename(&short, &long).unwrap();
         samples.push((long, messages::REPOSITORY_PATH_TOO_LONG));
@@ -203,7 +203,10 @@ fn folder_selection_initializes_empty_directory_and_opens_repository(
                 assert!(view.tabs.iter().any(|tab| tab.path_key().as_deref()
                     == Some(&crate::normalize_repo_path(&path))));
                 assert_eq!(view.active_tab, view.tabs.last().map(|tab| tab.id));
-                assert_eq!(storage.load_recent_repos().unwrap()[0].0, path);
+                let recents = storage.load_recent_repos().unwrap();
+                assert_eq!(recents.len(), 1);
+                // Windows 临时目录可能使用 8.3 短名，Git 返回的是展开后的路径。
+                assert_eq!(recents[0].0.canonicalize().unwrap(), path.canonicalize().unwrap());
             });
         });
     }

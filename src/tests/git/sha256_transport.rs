@@ -289,13 +289,16 @@ fn sha256_transport_clone_follows_insteadof_before_selecting_proxy() {
 #[test]
 fn sha256_transport_clone_short_name_at_path_limit() {
     let dest = TempDir::new().unwrap();
-    let parent = dest.path().join("p".repeat(159 - dest.path().to_string_lossy().chars().count()));
+    let root = std::fs::canonicalize(dest.path()).unwrap();
+    let base = windows_path_length(&root);
+    assert!(base < 159);
+    let parent = root.join("p".repeat(159 - base));
     for (format, name) in [("sha1", "a"), ("sha256", "b")] {
         let (src, repo, service) = cli_repo(format);
         write_file(src.path(), "file", "original");
         commit_all(&repo, "first");
         let path = parent.join(name);
-        assert_eq!(path.to_string_lossy().chars().count(), 162);
+        assert_eq!(windows_path_length(&path), 162);
         service.clone_repo(&path_url(src.path()), &RepoPath::new(&path)).unwrap();
         assert_eq!(GitService::open_worktree(&path).unwrap().object_format().str(), format);
         assert_file_text(&path, "file", "original");

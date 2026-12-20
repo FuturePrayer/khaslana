@@ -195,20 +195,24 @@ fn confirm_does_not_repair_or_overwrite_a_new_invalid_git_directory() {
 #[test]
 fn windows_path_limit_is_checked_before_creating_git_metadata() {
     let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().to_string_lossy().chars().count() + 1;
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let base = git_support::windows_path_length(&root) + 1;
     // 1.9.8 在读取仓库格式前为最长对象名预留空间。独立按 Windows 上限和真实后缀计算。
     const LIMIT: usize = 260 - "/.git/objects/pack/pack-.pack.lock".len() - 64;
     assert!(base < LIMIT);
-    let too_long = dir.path().join("长".repeat(LIMIT + 1 - base));
+    let too_long = root.join("长".repeat(LIMIT + 1 - base));
     fs::create_dir(&too_long).unwrap();
     let error = GitService::inspect_directory(&too_long).unwrap_err();
     assert!(error.is_message(messages::INIT_DIRECTORY_TOO_LONG.key));
     assert!(!too_long.join(".git").exists());
 
-    let boundary = dir.path().join("长".repeat(LIMIT - base));
+    let boundary = root.join("长".repeat(LIMIT - base));
     fs::create_dir(&boundary).unwrap();
     let opened = GitService::init_directory(&needs_init(&boundary)).unwrap();
-    assert_eq!(opened.as_os_str(), boundary.as_os_str());
+    assert_eq!(
+        fs::canonicalize(&opened).unwrap(),
+        fs::canonicalize(&boundary).unwrap()
+    );
     let nested = boundary.join("subdirectory");
     fs::create_dir(&nested).unwrap();
     assert_workdir(&nested, &boundary);

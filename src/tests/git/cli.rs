@@ -41,6 +41,22 @@ pub fn git_command(root: &Path) -> std::process::Command {
     cmd
 }
 
+// Windows 临时目录可能是 8.3 短名。先展开已有目录，再按 Git 看到的路径构造边界样本。
+#[cfg(windows)]
+fn windows_git_path(path: &Path) -> String {
+    let value = path.to_str().unwrap().replace('\\', "/");
+    if let Some(unc) = value.strip_prefix("//?/UNC/") {
+        format!("//{unc}")
+    } else {
+        value.strip_prefix("//?/").unwrap_or(&value).to_owned()
+    }
+}
+
+#[cfg(windows)]
+pub fn windows_path_length(path: &Path) -> usize {
+    windows_git_path(path).chars().count()
+}
+
 pub fn git(root: &Path, args: &[&str]) -> String {
     let output = git_command(root).args(args).output().unwrap();
     assert!(
@@ -86,12 +102,12 @@ pub fn tag_head(root: &Path, format: &str) -> String {
 /// 三种短工作树分别只有独立 Git 目录、关联工作树目录或公共目录超限。
 #[cfg(windows)]
 pub fn long_metadata(root: &Path, format: &str) -> [std::path::PathBuf; 3] {
+    fs::create_dir(root).unwrap();
+    let base = windows_path_length(&fs::canonicalize(root).unwrap()) + 1;
     let sized = |length: usize| {
-        let base = root.to_string_lossy().chars().count() + 1;
         // Git for Windows 的 fsck 子进程还对 GIT_DIR 有字节上限，保留一个多字节字符。
         root.join(format!("长{}", "a".repeat(length - base - 1)))
     };
-    fs::create_dir(root).unwrap();
     let separate = root.join("short");
     fs::create_dir(&separate).unwrap();
     git(
@@ -127,7 +143,17 @@ pub fn long_metadata(root: &Path, format: &str) -> [std::path::PathBuf; 3] {
     );
     let meta = root.join("meta");
     fs::rename(sized(180).join("worktrees/common"), &meta).unwrap();
-    let native = |path: &Path| path.to_str().unwrap().replace('\\', "/");
+    let native = |path: &Path| {
+        let value = fs::canonicalize(path)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if let Some(unc) = value.strip_prefix("//?/UNC/") {
+            format!("//{unc}")
+        } else {
+            value.strip_prefix("//?/").unwrap_or(&value).to_owned()
+        }
+    };
     fs::write(common.join(".git"), format!("gitdir: {}\n", native(&meta))).unwrap();
     fs::write(meta.join("commondir"), format!("{}\n", native(&sized(180)))).unwrap();
 

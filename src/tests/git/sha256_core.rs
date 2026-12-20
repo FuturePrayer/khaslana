@@ -4,6 +4,8 @@ use std::path::Path;
 use git2::Repository;
 use tempfile::TempDir;
 
+#[cfg(windows)]
+use super::test_support::git_test_support::windows_path_length;
 use super::test_support::git_test_support::{cli_init, git, git_command, service, write_file};
 use super::{DirectoryTarget, GitService};
 use crate::types::{
@@ -1400,9 +1402,10 @@ fn sha256_core_history_pagination_restarts_after_directory_replacement() {
 
 #[cfg(windows)]
 fn long_path(dir: &TempDir, length: usize) -> std::path::PathBuf {
-    let base = dir.path().to_string_lossy().chars().count() + 1;
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let base = windows_path_length(&root) + 1;
     assert!(length > base);
-    let path = dir.path().join("长".repeat(length - base));
+    let path = root.join("长".repeat(length - base));
     fs::create_dir(&path).unwrap();
     path
 }
