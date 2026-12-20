@@ -41,6 +41,13 @@ impl GitService {
     }
 
     pub fn init_directory(target: &InitDirectory) -> Result<PathBuf> {
+        Self::init_directory_with_format(target, git2::ObjectFormat::Sha1)
+    }
+
+    pub fn init_directory_with_format(
+        target: &InitDirectory,
+        format: git2::ObjectFormat,
+    ) -> Result<PathBuf> {
         // 重新解析原入口，既能发现链接改指，也能发现路径未变的目录替换。
         let path = fs::canonicalize(target.path())?;
         let workdir_found = find_workdir(&path)?;
@@ -56,6 +63,7 @@ impl GitService {
         // 仅允许 libgit2 创建 .git，不补建已经消失的工作目录或其父目录。
         let mut options = RepositoryInitOptions::new();
         options
+            .object_format(format)
             .no_reinit(true)
             .mkdir(false)
             .mkpath(false)
@@ -64,15 +72,63 @@ impl GitService {
     }
 }
 
+impl GitService {
+    /// 直接打开仓库的统一入口。discover_path 仅查找目录和解析 gitfile，不加载对象格式。
+    pub fn open_repository(path: impl AsRef<Path>) -> Result<Repository> {
+        let path = path.as_ref();
+        let git_dir = Repository::discover_path(path, path.parent()).map_err(open_error)?;
+        let expected = super::open_config::preflight(&git_dir)?;
+        let repo = Repository::open(path).map_err(open_error)?;
+        if repo.object_format() != expected {
+            return Err(super::object_id::inconsistent_format());
+        }
+        Ok(repo)
+    }
+
+    pub(crate) fn open_bare_repository(path: &Path) -> Result<Repository> {
+        let git_dir = super::open_config::metadata_dir(path)?;
+        let expected = super::open_config::preflight(&git_dir)?;
+        let repo = Repository::open_bare(path)?;
+        if repo.object_format() != expected {
+            return Err(super::object_id::inconsistent_format());
+        }
+        Ok(repo)
+    }
+
+    /// 主动打开和会话恢复须在记录最近仓库、建立标签和排队前验证工作树与 HEAD。
+    pub fn open_worktree(path: &Path) -> Result<Repository> {
+        let repo = Self::open_repository(path)?;
+        checked_workdir(&repo)?;
+        Ok(repo)
+    }
+}
+
+fn open_error(error: git2::Error) -> GitError {
+    // gitfile 或 commondir 指向的实际目录可能远长于入口。1.9.8 在 discover 阶段就会
+    // 校验两者，且没有专用错误码，只匹配 fs_path.c 路径长度检查的原生诊断。
+    #[cfg(windows)]
+    if error.class() == git2::ErrorClass::Filesystem
+        && error.code() == ErrorCode::GenericError
+        && error.message().starts_with("path too long: '")
+        && error.message().ends_with('\'')
+    {
+        return GitError::Localized(LocalizedMessage::new(
+            messages::REPOSITORY_PATH_TOO_LONG,
+            &[("detail", &error.to_string())],
+        ));
+    }
+    error.into()
+}
+
 fn find_workdir(path: &Path) -> Result<Option<PathBuf>> {
     // discover 可能越过无效的 .git 找到外层仓库。逐层打开，遇到损坏的标记就停止。
     for dir in path.ancestors() {
-        match Repository::open(dir) {
+        match GitService::open_repository(dir) {
             Ok(repo) => return workdir(&repo).map(Some),
-            Err(error)
+            Err(GitError::Git(error))
                 if error.code() == ErrorCode::NotFound
                     && error.class() == git2::ErrorClass::Repository => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         }
         // 裸仓库缺失 HEAD、objects 或 refs 时，libgit2 也可能只报告未找到仓库。
         let exists = |name: &str| entry_exists(&dir.join(name));
@@ -90,10 +146,9 @@ fn find_workdir(path: &Path) -> Result<Option<PathBuf>> {
 }
 
 #[cfg(windows)]
-fn validate_init_path(path: &Path) -> Result<()> {
-    // libgit2 的 repository.c::validate_repo_path 在写完模板后重新打开仓库时才检查
-    // pack 锁文件的最大路径。提前按同一字符数上限检查，避免遗留无法打开的 .git。
-    let git_dir = path.join(".git");
+pub(super) fn exceeds_git_path_limit(git_dir: &Path) -> bool {
+    // libgit2 在读取对象格式前按最大 OID 宽度检查 pack 锁路径，SHA-1 仓库也同样受限。
+    // 初始化时库会先写模板再重开，因此需要提前检查最终元数据目录，包括子模块的独立 git_dir。
     let native = git_dir.to_string_lossy();
     let length = if let Some(unc) = native.strip_prefix(r"\\?\UNC\") {
         2 + unc.chars().count()
@@ -101,7 +156,12 @@ fn validate_init_path(path: &Path) -> Result<()> {
         native.strip_prefix(r"\\?\").unwrap_or(&native).chars().count()
     };
     let suffix = "/objects/pack/pack-.pack.lock".len() + libgit2_sys::GIT_OID_MAX_HEXSIZE;
-    if length + suffix > windows_sys::Win32::Foundation::MAX_PATH as usize {
+    length + suffix > windows_sys::Win32::Foundation::MAX_PATH as usize
+}
+
+#[cfg(windows)]
+pub(super) fn validate_init_path(path: &Path) -> Result<()> {
+    if exceeds_git_path_limit(&path.join(".git")) {
         return Err(GitError::Localized(LocalizedMessage::new(
             messages::INIT_DIRECTORY_TOO_LONG,
             &[],
@@ -110,7 +170,7 @@ fn validate_init_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn entry_exists(path: &Path) -> io::Result<bool> {
+pub(super) fn entry_exists(path: &Path) -> io::Result<bool> {
     // 悬空的 .git 符号链接也占用该路径，权限错误必须原样上报。
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -119,15 +179,19 @@ fn entry_exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn workdir(repo: &Repository) -> Result<PathBuf> {
+fn checked_workdir(repo: &Repository) -> Result<&Path> {
     let path = repo.workdir().ok_or_else(|| {
         GitError::Localized(LocalizedMessage::new(
             messages::A_BARE_REPOSITORY_HAS_NO_WORKING_TREE,
             &[],
         ))
     })?;
-    // 空仓库的 HEAD 可以尚未指向提交，但引用本身必须可读。
-    repo.find_reference("HEAD")?;
+    super::checked_head(repo)?;
+    Ok(path)
+}
+
+fn workdir(repo: &Repository) -> Result<PathBuf> {
+    let path = checked_workdir(repo)?;
     // libgit2 使用正斜杠且带末尾分隔符。和目录选择器统一，避免最近记录按不同字符串重复入库。
     Ok(path.components().collect())
 }
@@ -137,6 +201,15 @@ fn path_error(message: UiMessage, path: &Path) -> GitError {
         message,
         &[("path", &path.to_string_lossy())],
     ))
+}
+
+#[cfg(unix)]
+pub(super) type DirectoryId = (u64, u64);
+#[cfg(windows)]
+pub(super) type DirectoryId = (u64, [u8; 16]);
+
+pub(super) fn git_dir_id(repo: &Repository) -> Result<DirectoryId> {
+    Ok(directory_id(&open_directory(repo.path())?)?)
 }
 
 fn open_directory(path: &Path) -> Result<File> {
@@ -158,7 +231,7 @@ fn open_directory(path: &Path) -> Result<File> {
 }
 
 #[cfg(unix)]
-fn directory_id(directory: &File) -> io::Result<(u64, u64)> {
+fn directory_id(directory: &File) -> io::Result<DirectoryId> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = directory.metadata()?;
@@ -166,7 +239,7 @@ fn directory_id(directory: &File) -> io::Result<(u64, u64)> {
 }
 
 #[cfg(windows)]
-fn directory_id(directory: &File) -> io::Result<(u64, [u8; 16])> {
+fn directory_id(directory: &File) -> io::Result<DirectoryId> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,

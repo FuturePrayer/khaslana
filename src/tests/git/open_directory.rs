@@ -43,10 +43,35 @@ fn inspect_is_read_only_and_init_leaves_existing_files_untracked() {
         dir.path().canonicalize().unwrap()
     );
     let repo = Repository::open(root).unwrap();
+    assert_eq!(repo.object_format(), git2::ObjectFormat::Sha1);
     assert!(matches!(repo.head(), Err(e) if e.code() == ErrorCode::UnbornBranch));
     assert!(repo.index().unwrap().is_empty());
     git_support::assert_file_text(dir.path(), "原文件.txt", "unchanged");
     assert_workdir(dir.path(), dir.path());
+}
+
+#[test]
+fn sha256_init_cli_roundtrip_and_existing_repository_wins() {
+    use git2::ObjectFormat::{Sha1, Sha256};
+    for (format, other) in [(Sha1, Sha256), (Sha256, Sha1)] {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        git_support::write_file(root, "file", "unchanged");
+        let target = needs_init(root);
+        let later = needs_init(root);
+        GitService::init_directory_with_format(&target, format).unwrap();
+        let repo = GitService::open_worktree(root).unwrap();
+        assert_eq!(repo.object_format(), format);
+        assert!(repo.index().unwrap().is_empty());
+        assert_eq!(git_support::git(root, &["rev-parse", "--show-object-format"]).trim(), format.str());
+        git_support::configure_user(&repo);
+        let oid = git_support::commit_all(&repo, "initial").to_string();
+        let config = fs::read(repo.path().join("config")).unwrap();
+        GitService::init_directory_with_format(&later, other).unwrap();
+        assert_eq!(config, fs::read(repo.path().join("config")).unwrap());
+        assert_eq!(git_support::git(root, &["rev-parse", "HEAD"]).trim(), oid);
+        git_support::git(root, &["fsck", "--full"]);
+    }
 }
 
 #[test]
@@ -171,24 +196,68 @@ fn confirm_does_not_repair_or_overwrite_a_new_invalid_git_directory() {
 fn windows_path_limit_is_checked_before_creating_git_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().to_string_lossy().chars().count() + 1;
-    // 锁定版本为 .git、pack 锁文件名和对象 ID 共预留 74 个字符。
-    // 临时目录本身没有空间容纳边界用例时，仍检查超限的拒绝路径。
-    let too_long = dir.path().join("长".repeat(187usize.saturating_sub(base).max(1)));
+    // 1.9.8 在读取仓库格式前为最长对象名预留空间。独立按 Windows 上限和真实后缀计算。
+    const LIMIT: usize = 260 - "/.git/objects/pack/pack-.pack.lock".len() - 64;
+    assert!(base < LIMIT);
+    let too_long = dir.path().join("长".repeat(LIMIT + 1 - base));
     fs::create_dir(&too_long).unwrap();
     let error = GitService::inspect_directory(&too_long).unwrap_err();
     assert!(error.is_message(messages::INIT_DIRECTORY_TOO_LONG.key));
     assert!(!too_long.join(".git").exists());
 
-    if base >= 186 {
-        return;
-    }
-    let boundary = dir.path().join("长".repeat(186 - base));
+    let boundary = dir.path().join("长".repeat(LIMIT - base));
     fs::create_dir(&boundary).unwrap();
     let opened = GitService::init_directory(&needs_init(&boundary)).unwrap();
     assert_eq!(opened.as_os_str(), boundary.as_os_str());
     let nested = boundary.join("subdirectory");
     fs::create_dir(&nested).unwrap();
     assert_workdir(&nested, &boundary);
+}
+
+#[cfg(windows)]
+#[test]
+fn sha256_core_open_long_worktree_preserves_other_gitfile_errors() {
+    use crate::types::GitError;
+    for format in ["sha1", "sha256"] {
+        let dir = TempDir::new().unwrap();
+        let base = dir.path().to_string_lossy().chars().count() + 1;
+        let work = dir.path().join("w".repeat(186 - base));
+        fs::create_dir(&work).unwrap();
+        let meta = dir.path().join("meta");
+        git_support::git(&work, &[
+            "init", "--template=", "-b", "main", &format!("--object-format={format}"),
+            &format!("--separate-git-dir={}", meta.display()),
+        ]);
+        let repo = GitService::open_worktree(&work).unwrap();
+        assert_eq!(repo.object_format().str(), format);
+        assert_eq!(repo.path().canonicalize().unwrap(), meta.canonicalize().unwrap());
+        drop(repo);
+
+        let gitfile = work.join(".git");
+        fs::write(&gitfile, "gitdir: ../path too long\n").unwrap();
+        let raw = Repository::discover_path(&work, work.parent()).unwrap_err();
+        let Err(GitError::Git(error)) = GitService::open_repository(&work) else {
+            panic!("损坏的 gitfile 应保留原生错误");
+        };
+        assert_eq!(error.code(), raw.code());
+        assert_eq!(error.class(), raw.class());
+        assert_eq!(error.message(), raw.message());
+        assert_eq!(fs::read_to_string(gitfile).unwrap(), "gitdir: ../path too long\n");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn sha256_core_windows_extended_paths_and_unc_count_native_characters() {
+    // 只验证路径计算，不连接 UNC 共享。
+    for (base, extended) in [(r"C:\", r"\\?\C:\"), (r"\\host\share\", r"\\?\UNC\host\share\")] {
+        let suffix = "长".repeat(162 - base.chars().count());
+        for prefix in [base, extended] {
+            assert!(super::validate_init_path(Path::new(&format!("{prefix}{suffix}"))).is_ok());
+            let error = super::validate_init_path(Path::new(&format!("{prefix}{suffix}长"))).unwrap_err();
+            assert!(error.is_message(messages::INIT_DIRECTORY_TOO_LONG.key));
+        }
+    }
 }
 
 #[cfg(windows)]

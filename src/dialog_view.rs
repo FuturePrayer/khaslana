@@ -382,6 +382,28 @@ impl RepositoryView {
                 .child(ui_text(explorer::INIT_DESCRIPTION)))
             .child(scrollable_frame_intrinsic("init-directory-path", ScrollbarMode::Vertical,
                 content.into_any_element(), handle, cx))
+            .child(div().flex().flex_col().gap_1()
+                .child(div().flex().items_center().gap_3().flex_wrap()
+                    .text_size(px(ui_theme::TYPE_BODY)).text_color(rgb(ui_theme::CONTENT_PRIMARY))
+                    .child(ui_text(explorer::OBJECT_FORMAT))
+                    .child(crate::ui::components::settings_segmented_group().children([
+                        (git2::ObjectFormat::Sha1, explorer::SHA1),
+                        (git2::ObjectFormat::Sha256, explorer::SHA256),
+                    ].into_iter().map(|(format, label)| {
+                        segmented_button(
+                            format!("init-{request_id}-{}", format.str()),
+                            self.directory_requests.init_format() == format,
+                            true,
+                        )
+                        .accessibility_label(ui_text(label))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.directory_requests.select_init_format(request_id, format);
+                            cx.notify();
+                        }))
+                        .child(ui_text(label))
+                    }))))
+                .child(div().text_size(px(12.0)).text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                    .child(ui_text(explorer::FORMAT_HINT))))
             .child(dialog_actions()
                 .child(self.button(ui_text(messages::CANCEL), true, |this, _, _| this.close_dialog(), cx))
                 .child(self.primary_button(ui_text(explorer::INIT), true,

@@ -4740,9 +4740,11 @@ fn dedupe_repo_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 /// 仓库切换下拉顶部的固定功能项。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RepoSwitcherAction {
-    /// 克隆仓库，排第一。
+    /// 新建本地仓库，排第一。
+    Create,
+    /// 克隆仓库，排第二。
     Clone,
-    /// 打开本地仓库，排第二。
+    /// 打开本地仓库，排第三。
     Open,
 }
 
@@ -4783,7 +4785,7 @@ pub(crate) struct RepoSwitcherRecentInput {
 /// 仓库切换下拉的三区结果。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RepoSwitcherSections {
-    /// 固定功能区：克隆、打开。
+    /// 固定功能区：新建、克隆、打开。
     pub actions: Vec<RepoSwitcherAction>,
     /// “打开项目”区：活动仓库置顶，其余已打开 tab 按最后活动时间倒序。
     pub open: Vec<RepoSwitcherRepo>,
@@ -4801,7 +4803,11 @@ pub(crate) fn build_repo_switcher_sections(
     mut tabs: Vec<RepoSwitcherTabInput>,
     recent: Vec<RepoSwitcherRecentInput>,
 ) -> RepoSwitcherSections {
-    let actions = vec![RepoSwitcherAction::Clone, RepoSwitcherAction::Open];
+    let actions = vec![
+        RepoSwitcherAction::Create,
+        RepoSwitcherAction::Clone,
+        RepoSwitcherAction::Open,
+    ];
 
     // 活动仓库置顶，其余按最后活动时间倒序。
     tabs.sort_by(|a, b| {
