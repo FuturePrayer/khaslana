@@ -4,9 +4,9 @@ use std::path::Path;
 use git2::Repository;
 use tempfile::TempDir;
 
-use super::test_support::git_test_support::{
-    cli_init, git, git_command, service, windows_path_length, write_file,
-};
+#[cfg(windows)]
+use super::test_support::git_test_support::windows_path_length;
+use super::test_support::git_test_support::{cli_init, git, git_command, service, write_file};
 use super::{DirectoryTarget, GitService};
 use crate::types::{
     ChangeState, CommitMessage, DiffEncodingChoice, DiffLineKind, DiffScope, HistoryScope, RepoPath,
