@@ -13,31 +13,51 @@ pub(crate) fn window_close_dialog_to_restore(
     saved.filter(|dialog| *dialog != DialogState::CreateRecoveryBranch || has_recovery_dialog)
 }
 
+#[cfg(test)]
+#[path = "tests/repository_open.rs"]
+mod repository_open_tests;
+
 impl RepositoryView {
     fn new(cx: &mut Context<Self>) -> Self {
+        let storage = Self::open_storage();
+        let language_preferences = Self::load_languages(&storage.0);
+        let ui_language = language_preferences.ui.resolve();
+        gpui_kit::component::set_locale(ui_language.kit_locale());
+        khaslana::ui_i18n::set_language(ui_language);
+        let mut view = Self::from_storage(cx, storage, language_preferences);
+        view.workflow_template_dir = workflow_templates_dir();
+        #[cfg(windows)]
+        match tray::TrayController::new() {
+            Ok(tray) => view.tray = Some(tray),
+            Err(error) => view.tray_error = Some(error),
+        }
+        Self::spawn_event_pump(view.rx.clone(), cx);
+        Self::spawn_ui_tick(view.tx.clone());
+        view
+    }
+
+    // 将桌面启动副作用留在 new，允许在独立存储和事件队列上验证仓库操作。
+    fn from_storage(
+        cx: &mut Context<Self>,
+        (storage, storage_status, storage_error): (
+            Arc<khaslana::AppStorage>,
+            Option<String>,
+            Option<String>,
+        ),
+        language_preferences: khaslana::language::LanguagePreferences,
+    ) -> Self {
         let (tx, rx) = async_channel::unbounded();
-        let (storage, storage_status, storage_error) = Self::open_storage();
         let credential_store = Arc::new(KeyringCredentialStore::with_storage(storage.clone()));
         let ai_settings = Self::load_ai_provider_settings(&storage);
         let remote_credential_bindings =
             Arc::new(Mutex::new(Self::load_remote_credential_bindings(&storage)));
         let proxy_settings = Self::load_proxy_settings(&storage);
         let external_merge_settings = Self::load_external_merge_settings(&storage);
-        let language_preferences = Self::load_languages(&storage);
         let ui_language = language_preferences.ui.resolve();
-        gpui_kit::component::set_locale(ui_language.kit_locale());
-        khaslana::ui_i18n::set_language(ui_language);
         let theme_mode = Self::load_theme_mode(&storage);
         let theme_accent = Self::load_theme_accent(&storage);
         let layout_preferences = Self::load_layout_preferences(&storage);
         let proxy_custom = proxy_settings.custom.normalized();
-        #[cfg(windows)]
-        let (tray, tray_error) = match tray::TrayController::new() {
-            Ok(tray) => (Some(tray), None),
-            Err(error) => (None, Some(error)),
-        };
-        Self::spawn_event_pump(rx.clone(), cx);
-        Self::spawn_ui_tick(tx.clone());
         let tasks = TaskExecutor::new(tx.clone());
 
         Self {
@@ -55,7 +75,7 @@ impl RepositoryView {
             ssh_ui: repository_ssh_ui::SshUiState::new(cx),
             workflow_templates: Vec::new(),
             workflow_templates_request_id: 0,
-            workflow_template_dir: workflow_templates_dir(),
+            workflow_template_dir: None,
             remote_workflow_loading: false,
             remote_workflow_catalog_request_id: 0,
             remote_workflow_catalog: Vec::new(),
@@ -187,9 +207,9 @@ impl RepositoryView {
             dialog_before_window_close: None,
             exit_requested: false,
             #[cfg(windows)]
-            tray,
+            tray: None,
             #[cfg(windows)]
-            tray_error,
+            tray_error: None,
             #[cfg(windows)]
             main_window: None,
             #[cfg(windows)]
@@ -1038,7 +1058,7 @@ impl RepositoryView {
             if !seen.insert(key) {
                 continue;
             }
-            if !path.exists() || Repository::open(&path).is_err() {
+            if !path.exists() || GitService::open_worktree(&path).is_err() {
                 failed += 1;
                 continue;
             }
@@ -1337,7 +1357,7 @@ impl RepositoryView {
         self.tasks.spawn(TaskKind::Short, move || {
             // 外层执行器会捕获 panic，但仍需要给本会话发收尾事件，不能留下 loading。
             let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let repo = Repository::open(&repo_path).map_err(|error| error.to_string());
+                let repo = GitService::open_repository(&repo_path).map_err(|error| error.to_string());
                 paths.iter().map(|path| {
                     let result = match &repo {
                         Ok(repo) => service.conflict_file_view(repo, Path::new(path)).map_err(|error| error.to_string()),
@@ -1497,7 +1517,7 @@ impl RepositoryView {
             khaslana::ui_i18n::encode(messages::CONFLICT_DRAFT_APPLIED_TO_THE_WORKING_TREE, &[])
         };
         self.spawn_operation_for_tab(Some(tab_id), label, move || {
-            let mut repo = Repository::open(repo_path)?;
+            let mut repo = GitService::open_repository(repo_path)?;
             let snapshot = if resolve {
                 service.apply_conflict_draft_and_resolve(&mut repo, Path::new(&path), &draft)?
             } else {
@@ -3159,7 +3179,7 @@ impl RepositoryView {
         let tx = self.tx.clone();
         self.tasks.spawn(TaskKind::Long, move || {
             let result = (|| -> khaslana::Result<()> {
-                let repo = Repository::open(repo_path)?;
+                let repo = GitService::open_repository(repo_path)?;
                 service.test_proxy(&repo, &RemoteName::new(remote))?;
                 Ok(())
             })();

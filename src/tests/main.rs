@@ -1342,7 +1342,11 @@ fn repo_switcher_sections_actions_fixed_order() {
     let sections = build_repo_switcher_sections(None, vec![], vec![]);
     assert_eq!(
         sections.actions,
-        vec![RepoSwitcherAction::Clone, RepoSwitcherAction::Open]
+        vec![
+            RepoSwitcherAction::Create,
+            RepoSwitcherAction::Clone,
+            RepoSwitcherAction::Open,
+        ]
     );
     assert!(sections.open.is_empty());
     assert!(sections.recent.is_empty());
@@ -1434,7 +1438,11 @@ fn repo_switcher_filter_sections_filters_both_areas() {
     assert_eq!(filtered.recent[0].path_key, "khaslana-broker");
     assert_eq!(
         filtered.actions,
-        vec![RepoSwitcherAction::Clone, RepoSwitcherAction::Open]
+        vec![
+            RepoSwitcherAction::Create,
+            RepoSwitcherAction::Clone,
+            RepoSwitcherAction::Open,
+        ]
     );
 
     // 空查询原样返回

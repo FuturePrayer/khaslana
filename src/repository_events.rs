@@ -222,6 +222,10 @@ impl RepositoryView {
             } => {
                 self.with_tab_context(tab_id, |this| {
                     if load_id == this.repository_load_id {
+                        // 快照到达前仍处于忙碌状态，保留快速打开失败的通知，旧请求不得弹出。
+                        if this.busy {
+                            this.notify_error(error.clone(), cx);
+                        }
                         this.loading = RepositoryLoading::default();
                         this.operation_kind = OperationKind::Local;
                         this.status = encode(messages::LOAD_FAILED, &[]).to_string();
@@ -1550,7 +1554,10 @@ impl RepositoryView {
             }
             UiEvent::OpenRepositoryFolderSelected { path } => {
                 if let Some(path) = path {
-                    self.open_repo(path);
+                    #[cfg(windows)]
+                    self.open_external_directories(vec![path], cx);
+                    #[cfg(not(windows))]
+                    self.open_repo(path, cx);
                 } else {
                     self.status = encode(messages::FOLDER_CANCELLED, &[]).to_string();
                     self.last_error = None;

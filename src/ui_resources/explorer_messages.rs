@@ -53,6 +53,14 @@ pub const INIT_DESCRIPTION: UiMessage = UiMessage::new(
     "此文件夹不属于任何 Git 仓库。要在这里初始化仓库吗？现有文件会保留，不会自动暂存或提交。",
     "This folder is outside any Git repository. Initialize one here? Existing files will be kept. Nothing will be staged or committed.",
 );
+pub const OBJECT_FORMAT: UiMessage = UiMessage::new("explorer.init.object_format", "对象格式", "Object format");
+pub const SHA1: UiMessage = UiMessage::new("explorer.init.sha1", "SHA-1", "SHA-1");
+pub const SHA256: UiMessage = UiMessage::new("explorer.init.sha256", "SHA-256（实验性）", "SHA-256 (experimental)");
+pub const FORMAT_HINT: UiMessage = UiMessage::new(
+    "explorer.init.format_hint",
+    "与远端同步时，两端的对象格式必须一致。",
+    "Choose the same object format as the remote you plan to use.",
+);
 pub const INIT: UiMessage = UiMessage::new("explorer.init.confirm", "初始化并打开", "Initialize and open");
 pub const OPEN_FAILED: UiMessage = UiMessage::new(
     "explorer.open_failed",
@@ -80,6 +88,10 @@ pub const ALL_MESSAGES: &[UiMessage] = &[
     ATTACH_FAILED,
     INIT_TITLE,
     INIT_DESCRIPTION,
+    OBJECT_FORMAT,
+    SHA1,
+    SHA256,
+    FORMAT_HINT,
     INIT,
     OPEN_FAILED,
     INIT_FAILED,

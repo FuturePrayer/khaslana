@@ -1,8 +1,9 @@
 //! 资源管理器请求可能先于启动提示到达。按顺序处理，确认前不改变仓库或会话。
+use crate::repository_operations::repository_open_error;
 use crate::system_integration::messages;
 use crate::*;
 use khaslana::git::DirectoryTarget;
-use khaslana::ui_i18n::{encode, encode_with_messages};
+use khaslana::ui_i18n::encode_with_messages;
 
 #[derive(Default)]
 pub(crate) struct DirectoryRequests {
@@ -10,6 +11,7 @@ pub(crate) struct DirectoryRequests {
     request_id: u64,
     checking: bool,
     ready: Option<Arc<DirectoryTarget>>,
+    selected_format: Option<git2::ObjectFormat>,
 }
 
 #[derive(Clone, Debug)]
@@ -39,7 +41,18 @@ impl DirectoryRequests {
     fn next(&mut self) {
         self.paths.pop_front();
         self.ready = None;
+        self.selected_format = None;
         self.checking = false;
+    }
+
+    pub(crate) fn init_format(&self) -> git2::ObjectFormat {
+        self.selected_format.unwrap_or(git2::ObjectFormat::Sha1)
+    }
+
+    pub(crate) fn select_init_format(&mut self, id: u64, format: git2::ObjectFormat) {
+        if self.awaiting_confirmation(id) {
+            self.selected_format = Some(format);
+        }
     }
 
     fn begin(&mut self) -> Option<(u64, PathBuf)> {
@@ -60,19 +73,6 @@ impl DirectoryRequests {
         !self.checking
             && self.request_id == id
             && matches!(self.ready.as_deref(), Some(DirectoryTarget::NeedsInit(_)))
-    }
-}
-
-fn directory_error(error: khaslana::GitError) -> String {
-    if let khaslana::GitError::Localized(message) = error {
-        let args: Vec<_> = message
-            .args
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        encode(message.message, &args)
-    } else {
-        error.to_string()
     }
 }
 
@@ -133,6 +133,7 @@ impl RepositoryView {
         };
         // 只有明确按下初始化按钮时才会带上已探测的目录身份。
         let confirmed = self.directory_requests.ready.take();
+        let format = self.directory_requests.init_format();
         let tx = self.tx.clone();
         self.tasks.spawn(TaskKind::Short, move || {
             let message = if confirmed.is_some() {
@@ -143,7 +144,8 @@ impl RepositoryView {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let result = match confirmed.as_deref() {
                     Some(DirectoryTarget::NeedsInit(target)) => {
-                        GitService::init_directory(target).map(DirectoryTarget::Repository)
+                        GitService::init_directory_with_format(target, format)
+                            .map(DirectoryTarget::Repository)
                     }
                     _ => GitService::inspect_directory(&path),
                 };
@@ -154,7 +156,7 @@ impl RepositoryView {
                 result
             }));
             let result = match result {
-                Ok(result) => result.map(Arc::new).map_err(directory_error),
+                Ok(result) => result.map(Arc::new).map_err(repository_open_error),
                 Err(panic) => Err(tasks::panic_message(panic)),
             }
             .map_err(|error| {
