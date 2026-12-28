@@ -21,6 +21,7 @@ struct Server {
 enum Protocol {
     Git,
     Http,
+    Redirect,
     HttpReply(&'static [u8]),
 }
 
@@ -46,6 +47,10 @@ fn http_request(root: &Path, stream: &mut TcpStream, protocol: Protocol) -> io::
         if let Some(value) = header.strip_prefix("content-length:") { length = value.trim().parse().unwrap(); }
         if header == "transfer-encoding: chunked" { chunked = true; }
         if header == "expect: 100-continue" { (&*stream).write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?; }
+    }
+    if matches!(protocol, Protocol::Redirect) {
+        // 127.0.0.1 与 localhost 是两个主机名。使用 HTTPS Location 同时覆盖 WinHTTP 的升级跳转。
+        return stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: https://localhost:1/test.git/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
     let mut body = Vec::new();
     loop {
@@ -274,6 +279,7 @@ fn sha256_transport_clone_follows_insteadof_before_selecting_proxy() {
     write_file(config.path(), ".gitconfig", "[url \"ssh+git://git@127.0.0.1:1/\"]\n\tinsteadOf = klado-test/\n");
     let service = service().with_proxy_settings(NetworkProxySettings {
         mode: NetworkProxyMode::Custom,
+        exclusions: String::new(),
         custom: CustomProxySettings {
             socks5_proxy: "socks5://127.0.0.1:1".into(),
             ..Default::default()
@@ -399,6 +405,83 @@ fn sha256_transport_push_needs_reference_confirmation() {
         repo.remote_set_url("origin", &path_url(dest.path())).unwrap();
         service.push(&mut repo, &origin).unwrap();
     }
+}
+
+#[test]
+fn git_proxy_uses_rewritten_loopback_for_test_fetch_and_push() {
+    use crate::proxy::{NetworkProxyMode, NetworkProxySettings};
+    let dest = bare("sha1");
+    let server = Server::listen(dest.path(), Protocol::Http);
+    let (dir, mut repo, service) = init_repo();
+    write_file(dir.path(), "file", "local");
+    let first = commit_all(&repo, "first");
+    let actual = format!("http://{}/test.git", server.address);
+    let mut config = repo.config().unwrap();
+    config.set_str(&format!("url.http://{}/.insteadOf", server.address), "loopback/").unwrap();
+    repo.remote("origin", "loopback/test.git").unwrap();
+    let origin = RemoteName::new("origin");
+    let mut settings = NetworkProxySettings {
+        mode: NetworkProxyMode::Custom,
+        exclusions: "127.0.0.0/8".into(),
+        ..Default::default()
+    };
+    settings.custom.http_proxy = "http://name:secret@127.0.0.1:1".into();
+    let service = service.with_proxy_settings(settings.clone());
+    service.push(&mut repo, &origin).unwrap();
+    let report = service.test_proxy(&repo, &origin).unwrap();
+    assert_eq!(report, settings.describe_for_remote(Some(&actual)));
+    assert_eq!(crate::ui_i18n::message_key(&report).as_deref(), Some(crate::types::domain_ui_resources::PROXY_EXCLUDED.key));
+    assert!(!report.contains("secret"));
+    service.fetch(&mut repo, &origin).unwrap();
+    assert_eq!(repo.refname_to_id("refs/remotes/origin/main").unwrap(), first);
+
+    // 显式空代理覆盖仓库 http.proxy 及进程环境；系统模式应返回实际的直连提示。
+    config.set_str("http.proxy", "http://127.0.0.1:1").unwrap();
+    config.set_str("remote.origin.proxy", "").unwrap();
+    settings.mode = NetworkProxyMode::System;
+    settings.exclusions = "unrelated.test".into();
+    let service = service.with_proxy_settings(settings);
+    assert_eq!(service.test_proxy(&repo, &origin).unwrap(), crate::proxy::describe_system_route(None));
+}
+
+#[test]
+fn git_proxy_blocks_cross_host_redirects_during_standalone_probes_and_transfers() {
+    use crate::credentials::{CredentialRequest, CredentialScope, CredentialStore, GitCredential, MemoryCredentialStore};
+    use crate::proxy::{NetworkProxyMode, NetworkProxySettings};
+    let dest = bare("sha1");
+    let server = Server::listen(dest.path(), Protocol::Redirect);
+    let (dir, mut repo, service) = init_repo();
+    write_file(dir.path(), "file", "seed");
+    commit_all(&repo, "seed");
+    let url = format!("http://{}/test.git", server.address);
+    repo.remote("origin", &url).unwrap();
+    repo.config().unwrap().set_bool("http.followRedirects", true).unwrap();
+    let origin = RemoteName::new("origin");
+    let service = service.with_proxy_settings(NetworkProxySettings {
+        mode: NetworkProxyMode::Custom,
+        exclusions: "127.0.0.1".into(),
+        ..Default::default()
+    });
+    let assert_blocked = |error: crate::GitError| {
+        let crate::GitError::Git(error) = error else { panic!("预期 libgit2 拒绝跳转") };
+        // 核对原生错误，避免把其他连接错误（包括已经尝试连接跳转目标）误当成拦截。
+        assert!(error.message().contains("cannot redirect from '127.0.0.1' to 'localhost'"), "{error:?}");
+    };
+    assert_blocked(service.test_proxy(&repo, &origin).unwrap_err());
+    assert_blocked(service.source_format(repo.find_remote("origin").unwrap(), None).unwrap_err());
+    assert_blocked(service.fetch(&mut repo, &origin).unwrap_err());
+    assert_blocked(service.push(&mut repo, &origin).unwrap_err());
+    assert_blocked(service.clone_repo(&url, &RepoPath::new(dir.path().join("clone"))).unwrap_err());
+    let store = MemoryCredentialStore::new();
+    let record = store.save_record(&CredentialRequest {
+        url, username_from_url: None, allowed_types: git2::CredentialType::USER_PASS_PLAINTEXT,
+        repo_path: None, remote_name: None, operation_id: None,
+    }, &GitCredential::UserPass {
+        username: "test".into(), secret: "never-send".into(), display_name: None,
+        save_to_keyring: false, scope: CredentialScope::Host,
+    }).unwrap();
+    // 固定凭据即使没有配置代理排除也不能跨主机重放。
+    assert_blocked(crate::credentials::test_credential_connection(&store, &record).unwrap_err());
 }
 
 #[test]

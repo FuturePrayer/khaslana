@@ -249,6 +249,7 @@ fn clone_honors_custom_proxy_settings() {
     let (_seed_dir, _seed_repo, base_service) = git_support::init_repo();
     let service = base_service.with_proxy_settings(NetworkProxySettings {
         mode: NetworkProxyMode::Custom,
+        exclusions: String::new(),
         custom: CustomProxySettings {
             https_proxy: format!("http://{proxy_addr}"),
             ..Default::default()
@@ -2089,9 +2090,181 @@ fn test_proxy_connects_to_current_remote_refs() {
         .push(&mut seed_repo, &RemoteName::new("origin"))
         .unwrap();
 
-    service
-        .test_proxy(&seed_repo, &RemoteName::new("origin"))
-        .unwrap();
+    let route = service.test_proxy(&seed_repo, &RemoteName::new("origin")).unwrap();
+    assert_eq!(crate::ui_i18n::message_key(&route).as_deref(), Some(domain_ui_resources::NO_PROXY.key));
+}
+
+#[test]
+fn proxy_draft_is_isolated_and_unavailable_settings_do_not_fall_back() {
+    use crate::proxy::NetworkProxyMode;
+    let (dir, mut repo, service) = git_support::init_repo();
+    git_support::write_file(dir.path(), "file", "seed");
+    git_support::commit_all(&repo, "seed");
+    let (remote, _) = create_bare_remote_with_seed("file", "remote");
+    repo.remote("origin", &git_support::path_url(remote.path())).unwrap();
+    let origin = RemoteName::new("origin");
+    let failed = service.clone().with_proxy_settings(NetworkProxySettings {
+        mode: NetworkProxyMode::Unavailable,
+        ..Default::default()
+    });
+    let key = domain_ui_resources::PROXY_UNAVAILABLE.key;
+    assert!(failed.test_proxy(&repo, &origin).unwrap_err().is_message(key));
+    assert!(failed.fetch(&mut repo, &origin).unwrap_err().is_message(key));
+    assert!(failed.push(&mut repo, &origin).unwrap_err().is_message(key));
+    let draft = failed.clone().with_proxy_settings(NetworkProxySettings {
+        mode: NetworkProxyMode::System,
+        exclusions: "unrelated.test".into(),
+        ..Default::default()
+    });
+    let description = draft.test_proxy(&repo, &origin).unwrap();
+    assert_eq!(description, crate::proxy::describe_system_route(None));
+    assert!(failed.test_proxy(&repo, &origin).unwrap_err().is_message(key));
+    assert!(service.test_proxy(&repo, &origin).is_ok());
+}
+
+#[test]
+fn git_proxy_checks_fetch_push_and_probe_after_rewrites() {
+    use crate::proxy::NetworkProxyMode;
+    let (dir, mut repo, service) = git_support::init_repo();
+    git_support::write_file(dir.path(), "file", "seed");
+    git_support::commit_all(&repo, "seed");
+    let mut settings = NetworkProxySettings {
+        mode: NetworkProxyMode::Custom,
+        exclusions: "alias.test".into(),
+        ..Default::default()
+    };
+    settings.custom.socks5_proxy = "socks5://127.0.0.1:1".into();
+    let service = service.with_proxy_settings(settings);
+    let mut config = repo.config().unwrap();
+    config.set_str("url.ssh://git@127.0.0.1:1/.insteadOf", "https://alias.test/").unwrap();
+    repo.remote("origin", "https://alias.test/repo").unwrap();
+    let origin = RemoteName::new("origin");
+    let key = crate::ssh_host_trust::UNSUPPORTED_PROXY.key;
+    assert!(service.test_proxy(&repo, &origin).unwrap_err().is_message(key));
+    assert!(service.fetch(&mut repo, &origin).unwrap_err().is_message(key));
+    let source = repo.remote_anonymous("https://alias.test/repo").unwrap();
+    assert!(service.source_format(source, Some(&repo)).unwrap_err().is_message(key));
+
+    let (fetch, _) = create_bare_remote_with_seed("file", "remote");
+    let url = git_support::path_url(fetch.path());
+    repo.remote_set_url("origin", &url).unwrap();
+    config.set_str("url.ssh://git@127.0.0.1:1/push.pushInsteadOf", &url).unwrap();
+    assert!(service.test_proxy(&repo, &origin).is_ok());
+    assert!(service.push(&mut repo, &origin).unwrap_err().is_message(key));
+    config.remove("url.ssh://git@127.0.0.1:1/push.pushInsteadOf").unwrap();
+    repo.remote_set_pushurl("origin", Some("https://alias.test/publish")).unwrap();
+    assert!(service.push(&mut repo, &origin).unwrap_err().is_message(key));
+    assert!(service.fetch(&mut repo, &origin).is_ok());
+}
+
+#[test]
+fn git_system_proxy_respects_remote_and_url_precedence_and_redacts_secrets() {
+    use crate::git::transport::GitRoute;
+    use crate::proxy::NetworkProxyMode;
+    use git2::Binding;
+    let (_dir, repo, service) = git_support::init_repo();
+    let mut config = repo.config().unwrap();
+    config.set_str("http.proxy", "socks5h://127.0.0.1:1080").unwrap();
+    config.set_str("http.https://mirror.test/team/.proxy", "http://url:secret@127.0.0.1:8080").unwrap();
+    config.set_str("url.https://mirror.test/.insteadOf", "example/").unwrap();
+    let remote = repo.remote("origin", "example/team/repo").unwrap();
+    config.set_str("remote.origin.proxy", "http://user:private@127.0.0.1:7980").unwrap();
+    let settings = NetworkProxySettings { mode: NetworkProxyMode::System, ..Default::default() };
+    let url = remote.url().unwrap();
+    assert_eq!(url, "https://mirror.test/team/repo");
+    let check_route = |port: &str| {
+        let route = GitRoute::check(&settings, &remote, url).unwrap();
+        let description = route.describe(&settings, url).unwrap();
+        assert!(description.contains(port));
+        assert!(!description.contains("secret") && !description.contains("private"));
+        let options = route.probe_options(&settings, url).unwrap().unwrap();
+        assert_eq!(options.raw().kind, libgit2_sys::GIT_PROXY_SPECIFIED);
+    };
+    check_route(":7980");
+    config.remove("remote.origin.proxy").unwrap();
+    check_route(":8080");
+    config.remove("http.https://mirror.test/team/.proxy").unwrap();
+    let service = service.with_proxy_settings(settings);
+    let error = service.test_proxy(&repo, &RemoteName::new("origin")).unwrap_err();
+    assert!(error.is_message(domain_ui_resources::GIT_HTTP_SOCKS_UNSUPPORTED.key));
+    assert!(service.fetch_options_for_remote(Some(&repo), &remote).is_err());
+    config.set_str("http.proxy", "http://user:neverlog@127.0.0.1:0").unwrap();
+    let error = service.test_proxy(&repo, &RemoteName::new("origin")).unwrap_err();
+    assert!(error.is_message(domain_ui_resources::INVALID_PROXY_ADDRESS.key));
+    assert!(!error.to_string().contains("neverlog"));
+    crate::ui_i18n::validate(&[transport::SYSTEM_PROXY_FAILED, submodule::SUBMODULE_SOURCE_CHANGED]).unwrap();
+}
+
+#[test]
+fn git_ssh_system_proxy_checks_the_repository_that_owns_the_remote() {
+    use crate::git::transport::GitRoute;
+    use crate::proxy::NetworkProxyMode;
+    let (_dir, repo, _) = git_support::init_repo();
+    let mut config = repo.config().unwrap();
+    let url = "ssh://git@127.0.0.1:1/repo";
+    let remote = repo.remote("origin", url).unwrap();
+    let probe = repo.remote_anonymous(url).unwrap();
+    let mut settings = NetworkProxySettings { mode: NetworkProxyMode::System, ..Default::default() };
+    config.set_str("http.proxy", "http://127.0.0.1:7890").unwrap();
+    for target in [&remote, &probe] {
+        let error = GitRoute::check(&settings, target, url).err().unwrap();
+        assert!(error.is_message(crate::ssh_host_trust::UNSUPPORTED_PROXY.key));
+    }
+    config.set_str("remote.origin.proxy", "http://user:hidden@127.0.0.1:0").unwrap();
+    let error = GitRoute::check(&settings, &remote, url).err().unwrap();
+    assert!(error.is_message(domain_ui_resources::INVALID_PROXY_ADDRESS.key));
+    assert!(!error.to_string().contains("hidden"));
+    settings.exclusions = "127.0.0.0/8".into();
+    assert!(GitRoute::check(&settings, &remote, url).is_ok());
+}
+
+#[test]
+fn submodule_source_probe_uses_named_proxy_before_sync() {
+    use crate::proxy::NetworkProxyMode;
+    let fixture = create_super_remote_with_named_submodules(&[("sub", "sub v1\n", None)]);
+    let (_dir, path, _) = clone_super_repo(&fixture, true);
+    let child = Repository::open(path.join("deps/sub")).unwrap();
+    let mut config = child.config().unwrap();
+    let original = config.get_string("remote.origin.url").unwrap();
+    config.set_str("http.proxy", "http://127.0.0.1:1").unwrap();
+    config.set_str("remote.origin.proxy", "socks5h://127.0.0.1:1080").unwrap();
+    set_gitmodules_url(&path, "deps/sub", "http://127.0.0.1:1/new");
+    let mut repo = Repository::open(&path).unwrap();
+    let service = fixture.service.with_proxy_settings(NetworkProxySettings {
+        mode: NetworkProxyMode::System,
+        ..Default::default()
+    });
+    let error = service.update_submodule_to_remote_latest(&mut repo, "deps/sub").unwrap_err();
+    assert!(error.is_message(domain_ui_resources::GIT_HTTP_SOCKS_UNSUPPORTED.key));
+    assert_eq!(config.get_string("remote.origin.url").unwrap(), original);
+}
+
+#[test]
+fn submodule_probe_and_fetch_check_the_childs_rewritten_remote() {
+    use crate::proxy::NetworkProxyMode;
+    let fixture = create_super_remote_with_named_submodules(&[("sub", "sub v1\n", None)]);
+    let (_dir, path, repo) = clone_super_repo(&fixture, true);
+    let child = Repository::open(path.join("deps/sub")).unwrap();
+    child.remote_set_url("origin", "https://alias.test/sub").unwrap();
+    child.config().unwrap().set_str("url.ssh://git@127.0.0.1:1/.insteadOf", "https://alias.test/").unwrap();
+    let mut settings = NetworkProxySettings {
+        mode: NetworkProxyMode::Custom,
+        exclusions: "alias.test".into(),
+        ..Default::default()
+    };
+    settings.custom.socks5_proxy = "socks5://127.0.0.1:1".into();
+    let service = fixture.service.with_proxy_settings(settings);
+    // 显式准备缓存的默认分支，删除后再验证需要独立连接探测的路径。
+    child.reference_symbolic(
+        "refs/remotes/origin/HEAD", "refs/remotes/origin/main", true, "test default branch",
+    ).unwrap();
+    for probe in [false, true] {
+        if probe {
+            child.find_reference("refs/remotes/origin/HEAD").unwrap().delete().unwrap();
+        }
+        let error = service.submodule_remote_sync_statuses(&repo).unwrap_err();
+        assert!(error.is_message(crate::ssh_host_trust::UNSUPPORTED_PROXY.key));
+    }
 }
 
 #[test]

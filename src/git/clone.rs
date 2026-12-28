@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use git2::{FetchOptions, build::{CheckoutBuilder, RepoBuilder}};
+use git2::build::{CheckoutBuilder, RepoBuilder};
 use super::GitService;
 use crate::types::{CloneOptions, GitError, OperationEvent, RepoPath, RepositorySnapshot, Result, domain_ui_resources};
 use crate::ui_i18n::LocalizedMessage;
@@ -67,9 +67,10 @@ impl GitService {
         // 用同一份 libgit2 展开全局 insteadOf。保留原始地址交给 clone，避免二次展开或改写 origin。
         let source = git2::Remote::create_detached(url)?;
         let expected = source.url()?;
-        let mut fetch = FetchOptions::new();
-        fetch.remote_callbacks(self.remote_callbacks_for_url(parent, Some(expected)));
-        self.apply_fetch_proxy(&mut fetch, Some(expected))?;
+        // origin 尚未创建，命名远端的系统代理留到 remote_create 里按真实仓库核验。
+        let mut fetch = git2::FetchOptions::new();
+        self.proxy_settings.apply_to_fetch_options(&mut fetch, Some(expected))?;
+        fetch.remote_callbacks(self.remote_callbacks_for_url(parent, expected));
         let mut source_error = None;
         let result = RepoBuilder::new()
             .fetch_options(fetch)
@@ -82,6 +83,7 @@ impl GitService {
                     if local.is_none() && actual != expected {
                         return Err(GitError::Localized(LocalizedMessage::new(domain_ui_resources::CLONE_SOURCE_CHANGED, &[])));
                     }
+                    super::transport::GitRoute::check(&self.proxy_settings, &remote, actual)?;
                     Ok(())
                 });
                 if let Err(error) = check {

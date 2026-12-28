@@ -434,6 +434,62 @@ fn host_key_distinguishes_protocol_families() {
 }
 
 #[test]
+fn credential_test_checks_protocol_host_and_port_before_reusing_secrets() {
+    use StoredCredentialKind::{HttpsUserPass, SshKey};
+    let expected = "https://user@example.test/group/repo";
+    assert!(same_credential_target(HttpsUserPass, expected, "https://EXAMPLE.test:443/new"));
+    for target in ["https://other.test/repo", "http://example.test/repo", "https://example.test:8443/repo",
+                   "https://example.test@other.test/repo", "file:///repo", "ssh://example.test/repo"] {
+        assert!(!same_credential_target(HttpsUserPass, expected, target));
+    }
+    let ssh = "git@example.test:group/repo";
+    assert!(same_credential_target(SshKey, ssh, "git+ssh://git@EXAMPLE.test:22/other"));
+    for target in ["ssh://other.test/repo", "git@other.test:group/@example.test:repo",
+                   "ssh://example.test:2222/repo", "https://example.test/repo", "C:/repo"] {
+        assert!(!same_credential_target(SshKey, ssh, target));
+    }
+    crate::ui_i18n::validate(&[CREDENTIAL_TARGET_CHANGED]).unwrap();
+}
+
+#[test]
+fn credential_test_rejects_cross_host_insteadof_before_loading_secret() {
+    use crate::language::Language;
+    const CHILD: &str = "KLADO_CREDENTIAL_REWRITE_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(["--exact", "credentials::tests::credential_test_rejects_cross_host_insteadof_before_loading_secret"])
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".gitconfig"), concat!(
+        "[url \"https://name:hidden@127.0.0.1:1/\"]\n\tinsteadOf = https://example.com/\n",
+        "[url \"ssh://git@127.0.0.1:1/\"]\n\tinsteadOf = git@example.com:\n",
+    )).unwrap();
+    // libgit2 搜索路径是进程级配置，只在本例的独立子进程中使用。
+    unsafe { git2::opts::set_search_path(git2::ConfigLevel::Global, dir.path()).unwrap(); }
+    let store = MemoryCredentialStore::new();
+    let mut record = credential_record(None);
+    for (kind, url) in [
+        (StoredCredentialKind::HttpsUserPass, "https://example.com/team/repo"),
+        (StoredCredentialKind::SshKey, "git@example.com:team/repo"),
+    ] {
+        record.kind = kind;
+        record.remote_url = url.into();
+        record.host = remote_host_key(url).unwrap();
+        let error = test_credential_connection(&store, &record).unwrap_err();
+        assert!(error.is_message(CREDENTIAL_TARGET_CHANGED.key));
+        for language in [Language::ZhCn, Language::En] {
+            let text = error.display_in(language);
+            assert!(text.contains(crate::ui_i18n::text_in(language, CREDENTIAL_TARGET_CHANGED)));
+            assert!(!text.contains("hidden"));
+        }
+    }
+}
+
+#[test]
 fn ssh_username_prefers_remote_url_identity() {
     assert_eq!(
         ssh_username_from_remote_url("git@github.com:owner/repo.git").as_deref(),

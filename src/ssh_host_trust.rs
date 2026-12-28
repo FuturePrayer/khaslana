@@ -122,10 +122,13 @@ impl SshEndpoint {
         {
             (rest.split(['/', '?', '#']).next().unwrap_or(""), true)
         } else if url.contains("://") || !url.contains(':') || url.as_bytes().get(1) == Some(&b':')
+            || url.split_once(':').is_some_and(|(prefix, _)| prefix.contains(['/', '\\']))
         {
             return Ok(None);
         } else {
-            let rest = url.rsplit_once('@').map_or(url, |(_, rest)| rest);
+            // SCP 的仓库路径也能包含 @ 和冒号，不能用路径末尾的内容替换真实主机。
+            let rest = url.split_once('@').filter(|(user, _)| !user.contains(':'))
+                .map_or(url, |(_, rest)| rest);
             let end = if rest.starts_with('[') {
                 rest.find("]:").map(|i| i + 1)
             } else {
@@ -312,16 +315,46 @@ pub fn ensure_supported_proxy(
     settings: &crate::proxy::NetworkProxySettings,
     url: Option<&str>,
 ) -> Result<()> {
+    ensure_supported_proxy_for_remote(settings, url, None)
+}
+
+pub(crate) fn ensure_supported_proxy_for_remote(
+    settings: &crate::proxy::NetworkProxySettings,
+    url: Option<&str>,
+    remote: Option<&git2::Remote<'_>>,
+) -> Result<()> {
     settings.validate()?;
     if let Some(url) = url
         && SshEndpoint::from_url(url)?.is_some()
     {
-        let git_proxy = settings.mode == crate::proxy::NetworkProxyMode::System
-            && git2::Config::open_default()
-                .ok()
-                .and_then(|config| config.get_string("http.proxy").ok())
-                .is_some_and(|value| !value.trim().is_empty());
-        if settings.proxy_url_for_target(url).is_some() || git_proxy {
+        // 明确排除的 SSH 主机允许直连，但不能跳过上面的代理配置与地址校验。
+        if settings.exclusion_for_target(url)?.is_some() {
+            return Ok(());
+        }
+        if settings.mode == crate::proxy::NetworkProxyMode::System {
+            let failed = || error(crate::git::transport::SYSTEM_PROXY_FAILED);
+            let (config, name) = match remote {
+                Some(remote) => (
+                    crate::git::transport::remote_config(remote).map_err(|_| failed())?,
+                    remote.name().map_err(|_| failed())?,
+                ),
+                None => (git2::Config::open_default().map_err(|_| failed())?, None),
+            };
+            // 命名远端的代理设置优先，匿名探测和凭据测试仍检查有效的 http.proxy。
+            let key = name.map(|name| format!("remote.{name}.proxy"));
+            for key in key.as_deref().into_iter().chain(["http.proxy"]) {
+                match config.get_string(key) {
+                    Ok(value) if value.is_empty() => break,
+                    Ok(value) => {
+                        crate::proxy::validate_system_proxy(&value)?;
+                        return Err(error(UNSUPPORTED_PROXY));
+                    }
+                    Err(err) if err.code() == git2::ErrorCode::NotFound => {}
+                    Err(_) => return Err(failed()),
+                }
+            }
+        }
+        if settings.proxy_url_for_target(url)?.is_some() {
             return Err(error(UNSUPPORTED_PROXY));
         }
     }
@@ -363,6 +396,7 @@ pub fn install_certificate_check<'a>(
             raw,
             provider.as_ref(),
             Duration::from_secs(120),
+            None,
         )
         .map_err(|err| {
             let message = match err {
@@ -386,12 +420,13 @@ pub fn install_certificate_check<'a>(
     });
 }
 
-fn verify(
+pub(crate) fn verify(
     endpoint: &SshEndpoint,
     algorithm: &str,
     raw: &[u8],
     provider: &dyn HostTrustProvider,
     timeout: Duration,
+    storage: Option<&AppStorage>,
 ) -> Result<()> {
     let system = system_known_hosts(endpoint, algorithm, raw);
     match system {
@@ -401,10 +436,15 @@ fn verify(
         }
         _ => {}
     }
-    let storage = AppStorage::open_default()?;
-    verify_with_storage(
-        &storage, endpoint, algorithm, raw, provider, timeout, system,
-    )
+    let default_storage;
+    let storage = match storage {
+        Some(storage) => storage,
+        None => {
+            default_storage = AppStorage::open_default()?;
+            &default_storage
+        }
+    };
+    verify_with_storage(storage, endpoint, algorithm, raw, provider, timeout, system)
 }
 
 fn verify_with_storage(

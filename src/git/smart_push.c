@@ -8,6 +8,37 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* GIT_PROXY_AUTO 没有公开的查询接口。复用项目锁定的静态 libgit2 的实际实现，
+ * 让远端名、URL 前缀、空值、环境变量和 no_proxy 的优先级与两个 HTTP 后端一致。
+ * 升级时须同时核对 src/util/net.h、src/libgit2/remote.h 和代理字符串所有权。 */
+#if LIBGIT2_VERSION_NUMBER != 1090800
+#error Review the libgit2 automatic proxy ABI before changing versions
+#endif
+typedef struct git_net_url {
+    char *scheme, *host, *port, *path, *query, *fragment, *username, *password;
+    unsigned int port_specified;
+} git_net_url;
+extern int git_net_url_parse(git_net_url *url, const char *str);
+extern void git_net_url_dispose(git_net_url *url);
+extern int git_remote__http_proxy(char **out, git_remote *remote, git_net_url *url);
+
+int klado_http_proxy(git_buf *out, git_remote *remote, const char *actual_url)
+{
+    git_net_url url = { 0 };
+    int result = git_net_url_parse(&url, actual_url);
+    if (!result && (!url.scheme || !url.host || !url.port || !url.path))
+        result = GIT_EINVALIDSPEC;
+    if (!result) {
+        /* 调用方提供全新 git_buf，返回的字符串由 git_buf_dispose 用同一分配器回收。 */
+        result = git_remote__http_proxy(&out->ptr, remote, &url);
+        if (out->ptr) out->size = strlen(out->ptr);
+    }
+    git_net_url_dispose(&url);
+    /* 配置错误可能包含敏感值，不让线程复用时的下一次调用读到这些错误。 */
+    if (result) git_error_clear();
+    return result;
+}
+
 typedef struct {
     git_smart_subtransport base;
     git_smart_subtransport *inner;

@@ -49,6 +49,22 @@ fn sha256_transport_template_cache_tracks_source_format() {
 }
 
 #[test]
+fn template_fetch_checks_cache_repository_url_rewrites() {
+    let target = TempDir::new().unwrap();
+    let cache = Repository::init_bare(target.path().join(CACHE_DIR)).unwrap();
+    cache.config().unwrap().set_str("url.ssh://git@127.0.0.1:1/.insteadOf", "templates/").unwrap();
+    let mut settings = crate::NetworkProxySettings {
+        mode: crate::NetworkProxyMode::Custom,
+        exclusions: "unrelated.test".into(),
+        ..Default::default()
+    };
+    settings.custom.socks5_proxy = "socks5://127.0.0.1:1".into();
+    let service = git_support::service().with_proxy_settings(settings);
+    let error = list_templates_from_url(&service, target.path(), "templates/repo").unwrap_err();
+    assert!(error.is_message(crate::ssh_host_trust::UNSUPPORTED_PROXY.key));
+}
+
+#[test]
 fn download_keeps_existing_local_template() {
     let (source_dir, source, service) = git_support::init_repo();
     git_support::write_file(source_dir.path(), "work-studio-files/demo.json5", SECOND);

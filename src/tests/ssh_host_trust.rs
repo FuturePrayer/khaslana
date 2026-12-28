@@ -17,6 +17,8 @@ impl HostTrustProvider for Decide {
 fn endpoints_keep_ports_and_strip_users() {
     for (url, host, port) in [
         ("git@EXAMPLE.com:repo.git", "example.com", 22),
+        ("git@EXAMPLE.com:team/@other.test:repo", "example.com", 22),
+        ("EXAMPLE.com:team/@other.test:repo", "example.com", 22),
         ("ssh://git@example.com:2222/repo", "example.com", 2222),
         ("SSH+GIT://git@example.com:2222/repo", "example.com", 2222),
         ("git+ssh://git@example.com:2222/repo", "example.com", 2222),
@@ -310,6 +312,59 @@ fn ssh_custom_proxy_is_refused_instead_of_direct() {
     );
     assert!(ensure_supported_proxy(&settings, Some("https://example.com/a")).is_ok());
 }
+#[test]
+fn ssh_exclusions_allow_only_matching_hosts_after_validation() {
+    use crate::proxy::{NetworkProxyMode, NetworkProxySettings};
+    let mut settings = NetworkProxySettings {
+        mode: NetworkProxyMode::Custom,
+        exclusions: "*.internal.test,192.168.0.0/16,::1".into(),
+        ..Default::default()
+    };
+    settings.custom.socks5_proxy = "socks5h://127.0.0.1:1080".into();
+    for url in [
+        "git@GIT.internal.test:project", "git.internal.test:project", "ssh+git://192.168.1.5:2222/repo",
+        "git+ssh://git@[::1]:2022/repo", "git@[::1]:repo", "./dir/file:version",
+    ] {
+        ensure_supported_proxy(&settings, Some(url)).unwrap();
+    }
+    for url in ["internal.test:repo", "git@public.test:group/@git.internal.test:repo"] {
+        assert!(ensure_supported_proxy(&settings, Some(url)).unwrap_err().is_message(UNSUPPORTED_PROXY.key));
+    }
+    let url = Some("git@host.internal.test:repo");
+    settings.custom.socks5_proxy = "socks5://localhost:0".into();
+    assert!(ensure_supported_proxy(&settings, url).is_err());
+    settings.mode = NetworkProxyMode::Unavailable;
+    assert!(ensure_supported_proxy(&settings, url).unwrap_err().is_message(
+        crate::types::domain_ui_resources::PROXY_UNAVAILABLE.key,
+    ));
+}
+
+#[test]
+fn ssh_system_git_proxy_is_blocked_unless_excluded() {
+    use crate::proxy::{NetworkProxyMode, NetworkProxySettings};
+    const CHILD: &str = "KLADO_SSH_SYSTEM_PROXY_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(["--exact", "ssh_host_trust::tests::ssh_system_git_proxy_is_blocked_unless_excluded"])
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".gitconfig"), "[http]\nproxy = http://127.0.0.1:7890\n").unwrap();
+    // 仅隔离子进程读取临时配置，不修改用户 Git 配置或并行测试的查找路径。
+    unsafe { git2::opts::set_search_path(git2::ConfigLevel::Global, dir.path()).unwrap(); }
+    let settings = NetworkProxySettings {
+        mode: NetworkProxyMode::System,
+        exclusions: "git.internal.test".into(),
+        ..Default::default()
+    };
+    ensure_supported_proxy(&settings, Some("git@git.internal.test:repo")).unwrap();
+    assert!(ensure_supported_proxy(&settings, Some("git@external.test:repo"))
+        .unwrap_err().is_message(UNSUPPORTED_PROXY.key));
+}
+
 #[test]
 fn completed_and_panicked_operations_invalidate_owned_requests() {
     let operation = {
