@@ -21,8 +21,9 @@ use crate::ui::components::{
 };
 use crate::ui::icons::ToolbarIcon;
 use crate::ui::theme::{self as theme, rgb};
-use crate::{FieldId, MainMode, RepositoryView, SettingsCategory};
-use catalog::{SearchEntry, SearchScope, SearchTarget, filter_entries, function_entries};
+use crate::{FieldId, MainMode, RepositoryView, SettingsCategory, ShortcutAction};
+use catalog::{RemoteCommands, SearchEntry, SearchScope, SearchTarget, filter_entries, function_entries};
+use khaslana::ui_i18n::{encode, text};
 use std::path::PathBuf;
 
 pub(crate) struct CodeSearchPaletteState {
@@ -36,11 +37,38 @@ pub(crate) struct CodeSearchPaletteState {
 }
 
 impl RepositoryView {
+    /// 只在仓库动作分发时检查，不重绑按键或截获输入。动态工作流复用切换工作流的限制。
+    pub(crate) fn allow_workspace_shortcut(
+        &mut self,
+        action: ShortcutAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // 连接设备和主机确认也能在本机仓库或无仓库时出现，先隔离浮层，再判断仓库。
+        if self.recording_shortcut.is_some()
+            || self.settings_center.is_some()
+            || self.active_dialog.is_some()
+            || self.top_overlay_kind().is_modal()
+        {
+            return false;
+        }
+        let Some(remote) = RemoteCommands::current(self) else {
+            return true;
+        };
+        if let Some(reason) = remote.shortcut_reason(action) {
+            self.notify_warning(encode(reason, &[]), cx);
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn toggle_code_search_palette(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_dialog.is_some() || self.recording_shortcut.is_some() {
+            return;
+        }
         if self.code_search_palette.is_some() {
             self.close_code_search();
         } else {
@@ -87,11 +115,13 @@ impl RepositoryView {
     }
 
     fn app_search_entries(&self) -> Vec<SearchEntry> {
+        let remote = RemoteCommands::current(self);
         let mut entries = function_entries(
             self.active_tab_id(),
             self.busy,
             self.snapshot.as_ref(),
             self.ai_settings.enabled,
+            remote.as_ref(),
         );
         // 空输入只构造设置结果，不遍历各仓库的分支、标签和贮藏。
         if self.code_palette_search.value.trim().is_empty() {
@@ -103,11 +133,12 @@ impl RepositoryView {
             .map(|palette| palette.scope)
             .unwrap_or_default();
         for tab in &self.tabs {
-            let Some(path) = tab.repo_path.as_ref() else {
+            // 远程 tab 不持有本机路径，不从快照或设备根目录推导可扫描路径。
+            let Some(path) = tab.repo_path.as_deref().filter(|path| repositories::is_local_path(path)) else {
                 continue;
             };
             let repo_name = tab.display_name();
-            // 仓库条目对所有已打开 tab 生成（便于快速切换）；
+            // 仓库条目对所有已打开的本机仓库生成（便于快速切换）；
             // 分支/标签等内容深入仍按范围门控：关闭态只深入活动仓库。
             entries.push(SearchEntry::new(
                 repo_name.clone(),
@@ -129,7 +160,7 @@ impl RepositoryView {
                 catalog::append_repository_entries(&mut entries, tab.id, &repo_name, snapshot);
             }
         }
-        if let Some(tab_id) = self.active_tab_id() {
+        if remote.is_none() && let Some(tab_id) = self.active_tab_id() {
             for template in &self.workflow_templates {
                 entries.push(SearchEntry::new(
                     template.display_name.clone(),
@@ -161,17 +192,9 @@ impl RepositoryView {
             }
         }
         for entry in &mut entries {
-            let target_tab = match &entry.target {
-                SearchTarget::Repository(id)
-                | SearchTarget::Branch(id, ..)
-                | SearchTarget::Tag(id, ..)
-                | SearchTarget::Remote(id, ..)
-                | SearchTarget::Stash(id, ..) => Some(*id),
-                _ => None,
-            };
             // 搜索可以继续导航当前仓库，但不能绕过仓库切换器的操作中守卫。
-            if self.busy && target_tab.is_some() && target_tab != self.active_tab_id() {
-                entry.disabled_reason = Some(khaslana::ui_i18n::text(messages::AN_OPERATION_IS_IN_PROGRESS_CANNOT_SWITCH_REPOSITORIES));
+            if self.busy && entry.target.local_tab().is_some_and(|id| Some(id) != self.active_tab_id()) {
+                entry.disabled_reason = Some(messages::AN_OPERATION_IS_IN_PROGRESS_CANNOT_SWITCH_REPOSITORIES);
             }
             if self.busy
                 && matches!(
@@ -179,7 +202,7 @@ impl RepositoryView {
                     SearchTarget::SavedRepository(_) | SearchTarget::SavedBranch(..)
                 )
             {
-                entry.disabled_reason = Some(khaslana::ui_i18n::text(messages::AN_OPERATION_IS_IN_PROGRESS_CANNOT_OPEN_ANOTHER_REPOSITORY));
+                entry.disabled_reason = Some(messages::AN_OPERATION_IS_IN_PROGRESS_CANNOT_OPEN_ANOTHER_REPOSITORY);
             }
         }
         filter_entries(entries, &self.code_palette_search.value)
@@ -193,22 +216,25 @@ impl RepositoryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.code_search_palette.as_ref().is_none_or(|palette| {
-            &palette.command != session
-                || palette.query != self.code_palette_search.value
-                || palette.catalog_changed
-        }) {
+        if self.active_dialog.is_some()
+            || self.top_overlay_kind() != crate::TopOverlayKind::CodePalette
+            || self.code_search_palette.as_ref().is_none_or(|palette| {
+                &palette.command != session
+                    || palette.query != self.code_palette_search.value
+                    || palette.catalog_changed
+            })
+        {
             return;
         }
         let Some(current) = self
             .app_search_entries()
             .into_iter()
-            .find(|candidate| candidate.target == entry.target && candidate.title == entry.title)
+            .find(|candidate| candidate.target == entry.target)
         else {
             return;
         };
         if let Some(reason) = current.disabled_reason {
-            self.notify_warning(reason, cx);
+            self.notify_warning(encode(reason, &[]), cx);
             return;
         }
         self.close_code_search();
@@ -228,9 +254,15 @@ impl RepositoryView {
             }
             target => {
                 self.close_settings_center();
+                if let Some(tab_id) = target.local_tab() {
+                    self.activate_tab(tab_id);
+                    if self.active_tab_id() != Some(tab_id) || self.is_remote_workspace() || self.repo_path.is_none() {
+                        cx.notify();
+                        return;
+                    }
+                }
                 match target {
-                    SearchTarget::Mode(tab_id, mode) | SearchTarget::Feature(tab_id, _, mode) => {
-                        self.activate_tab(tab_id);
+                    SearchTarget::Mode(_, mode) | SearchTarget::Feature(_, _, mode) => {
                         if mode == MainMode::Browse && self.browse.target.is_none() {
                             if let Some(branch) = self
                                 .snapshot
@@ -248,25 +280,17 @@ impl RepositoryView {
                             self.set_main_mode(mode);
                         }
                     }
-                    SearchTarget::Branch(tab_id, name, _kind) => {
-                        self.activate_tab(tab_id);
-                        self.locate_search_branch(name);
-                    }
+                    SearchTarget::Branch(_, name, _) => self.locate_search_branch(name),
                     SearchTarget::SavedRepository(path) => self.open_repo(path, cx),
                     SearchTarget::SavedBranch(path, name, kind) => {
                         self.open_saved_search_branch(path, name, kind, cx)
                     }
-                    SearchTarget::Tag(tab_id, name) => {
-                        self.activate_tab(tab_id);
-                        self.open_browse_tag(name);
-                    }
-                    SearchTarget::Remote(tab_id, name) => {
-                        self.activate_tab(tab_id);
+                    SearchTarget::Tag(_, name) => self.open_browse_tag(name),
+                    SearchTarget::Remote(_, name) => {
                         self.selected_remote = Some(name);
                         self.open_remote_manager();
                     }
-                    SearchTarget::Stash(tab_id, oid) => {
-                        self.activate_tab(tab_id);
+                    SearchTarget::Stash(_, oid) => {
                         if let Some(index) = self
                             .snapshot
                             .as_ref()
@@ -278,14 +302,14 @@ impl RepositoryView {
                             self.view_stash(index);
                         }
                     }
-                    SearchTarget::Repository(tab_id) => self.activate_tab(tab_id),
-                    SearchTarget::Workflow(tab_id, path) => {
-                        self.activate_tab(tab_id);
+                    SearchTarget::Repository(_) => {}
+                    SearchTarget::Workflow(_, path) => {
                         self.set_main_mode(MainMode::Workflow);
                         self.load_workflow_file(path, cx);
                     }
                     SearchTarget::OpenRepository => self.browse_open(),
                     SearchTarget::CloneRepository => self.open_clone_dialog(window, cx),
+                    SearchTarget::ConnectDevice => self.open_device_dialog(None, None),
                     SearchTarget::CreateBranch(_) => self.open_create_branch_dialog(),
                     SearchTarget::CreateTag(_) => {
                         self.open_tag_form_dialog(None, khaslana::ui_i18n::text(messages::CURRENT_HEAD).into())
@@ -326,6 +350,12 @@ impl RepositoryView {
         }
         let command_state = palette.command.clone();
         let search_all = palette.scope == SearchScope::AllRepositories;
+        let remote = self.is_remote_workspace();
+        let search_all_label = text(if remote {
+            catalog::LOCAL_REPOSITORIES
+        } else {
+            messages::SEARCH_ALL_REPOSITORIES
+        });
         let entries = self.app_search_entries();
         let count = entries.len();
         let progress_label = self
@@ -338,7 +368,8 @@ impl RepositoryView {
             .unwrap_or_else(|| khaslana::ui_i18n::format(messages::COUNT_RESULTS, &[("count", &(count).to_string())]));
         let items: Vec<_> = entries
             .iter()
-            .map(|entry| {
+            .enumerate()
+            .map(|(index, entry)| {
                 let entry = entry.clone();
                 CommandItem::new()
                     .label(entry.title.clone())
@@ -346,14 +377,11 @@ impl RepositoryView {
                     .child(move |_, _| {
                         let subtitle = entry
                             .disabled_reason
-                            .map(str::to_owned)
+                            .map(|reason| text(reason).to_owned())
                             .unwrap_or_else(|| entry.subtitle.clone());
                         let tooltip = format!("{}\n{}", entry.title, subtitle);
                         div()
-                            .id(format!(
-                                "app-search-item-{:?}-{}",
-                                entry.target, entry.title
-                            ))
+                            .id(format!("app-search-item-{:?}-{index}", entry.target))
                             .flex()
                             .items_center()
                             .w_full()
@@ -513,7 +541,11 @@ impl RepositoryView {
                                         div()
                                             .text_size(px(theme::TYPE_META))
                                             .text_color(rgb(theme::CONTENT_SECONDARY))
-                                            .child(khaslana::ui_i18n::text(messages::SEARCH_BRANCHES_COMMANDS_SETTINGS_REPOSITORIES_AND_WORKFLOWS)),
+                                            .child(text(if remote {
+                                                catalog::REMOTE_SEARCH_HINT
+                                            } else {
+                                                messages::SEARCH_BRANCHES_COMMANDS_SETTINGS_REPOSITORIES_AND_WORKFLOWS
+                                            })),
                                     ),
                             )
                             .child(
@@ -549,7 +581,13 @@ impl RepositoryView {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(rgb(theme::CONTENT_SECONDARY))
-                                    .child(if search_all { khaslana::ui_i18n::text(messages::SEARCH_ALL_REPOSITORIES) } else { khaslana::ui_i18n::text(messages::SEARCH_CURRENT_REPOSITORY_ONLY) }),
+                                    .child(if search_all {
+                                        search_all_label
+                                    } else if remote {
+                                        text(catalog::LOCAL_SWITCH_ONLY)
+                                    } else {
+                                        text(messages::SEARCH_CURRENT_REPOSITORY_ONLY)
+                                    }),
                             )
                             .child(self.toggle_switch(
                                 "app-search-all-repositories",
@@ -567,7 +605,7 @@ impl RepositoryView {
                                     this.sync_code_search_scope();
                                 },
                                 cx,
-                            ).label(khaslana::ui_i18n::text(messages::SEARCH_ALL_REPOSITORIES))),
+                            ).label(search_all_label)),
                     )
                     .child(div().flex_1().min_h(px(0.0)).px_2().child(command))
                     .child(

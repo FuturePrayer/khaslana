@@ -27,6 +27,10 @@ mod proxy_view;
 mod rebase_view;
 mod recovery_view;
 mod remote_branch_operation;
+mod device_dialog;
+mod device_dialog_resources;
+mod remote_workspace_resources;
+mod repository_remote;
 mod repository_actions;
 mod repository_clone;
 mod repository_core;
@@ -101,7 +105,7 @@ use khaslana::{
     KeyringCredentialStore, LineSelection, NetworkProxyMode, NetworkProxySettings, OperationEvent,
     ProgressEmitter, RemoteCredentialBinding, RemoteCredentialBindings, RemoteCredentialPolicy,
     RemoteInfo, RemoteName, RepoPath, RepositorySnapshot, ResetMode, SelectedDiffLine,
-    SelectionSide, SessionState, ShortcutBindings, SubmoduleInfo, SubmoduleRemoteSyncStatus,
+    SelectionSide, ShortcutBindings, SubmoduleInfo, SubmoduleRemoteSyncStatus,
     TagName, ThemeMode, UpdatePreferences, WorkflowSourceBranch, credential_display_target, credential_key_filename,
     credential_kind_label, credential_record_is_compatible_with_url, credential_record_label,
     credential_record_matches_remote_url, credential_scope_label, normalize_remote_url,
@@ -134,6 +138,9 @@ use ui::{
     theme as ui_theme,
 };
 use ui_helpers::*;
+#[cfg(test)]
+use khaslana::SessionState;
+use khaslana::remote_workspace::{WorkspaceLocation, WorkspaceSession};
 use workflow_editor::{WorkflowEditorState, workflow_editor_field_or_fallback};
 use workflow_view::{
     WorkflowInputFieldState, WorkflowLogEntry, WorkflowTemplateItem, workflow_templates_dir,
@@ -501,6 +508,13 @@ const DIFF_CACHE_CAPACITY: usize = 16;
 enum FieldId {
     CloneUrl,
     ClonePath,
+    DeviceName,
+    DeviceHost,
+    DevicePort,
+    DeviceUsername,
+    DeviceSecret,
+    DeviceKeyPath,
+    DeviceRoot,
     BranchName,
     BranchRename,
     RemoteName,
@@ -533,6 +547,7 @@ enum FieldId {
     ProxyHttpUrl,
     ProxyHttpsUrl,
     ProxySocks5Url,
+    ProxyExclusions,
     GitConfigUserName,
     GitConfigUserEmail,
     GitConfigDefaultBranch,
@@ -575,6 +590,13 @@ type DedicatedFieldAccessor = fn(&RepositoryView) -> &TextFieldState;
 const DEDICATED_FIELDS: &[(FieldId, DedicatedFieldAccessor)] = &[
     (FieldId::CloneUrl, |view: &RepositoryView| &view.clone_url),
     (FieldId::ClonePath, |view: &RepositoryView| &view.clone_path),
+    (FieldId::DeviceName, |view| &view.device_dialog.name),
+    (FieldId::DeviceHost, |view| &view.device_dialog.host),
+    (FieldId::DevicePort, |view| &view.device_dialog.port),
+    (FieldId::DeviceUsername, |view| &view.device_dialog.username),
+    (FieldId::DeviceSecret, |view| &view.device_dialog.secret),
+    (FieldId::DeviceKeyPath, |view| &view.device_dialog.key_path),
+    (FieldId::DeviceRoot, |view| &view.device_dialog.root),
     (FieldId::BranchName, |view: &RepositoryView| {
         &view.branch_name
     }),
@@ -667,6 +689,7 @@ const DEDICATED_FIELDS: &[(FieldId, DedicatedFieldAccessor)] = &[
     (FieldId::ProxySocks5Url, |view: &RepositoryView| {
         &view.proxy_socks5_url
     }),
+    (FieldId::ProxyExclusions, |view: &RepositoryView| &view.proxy_exclusions),
     (FieldId::GitConfigUserName, |view: &RepositoryView| {
         &view.git_config_ui.user_name
     }),
@@ -715,6 +738,13 @@ const DEDICATED_FIELDS: &[(FieldId, DedicatedFieldAccessor)] = &[
 pub(crate) const ALL_FIELD_IDS: &[FieldId] = &[
     FieldId::CloneUrl,
     FieldId::ClonePath,
+    FieldId::DeviceName,
+    FieldId::DeviceHost,
+    FieldId::DevicePort,
+    FieldId::DeviceUsername,
+    FieldId::DeviceSecret,
+    FieldId::DeviceKeyPath,
+    FieldId::DeviceRoot,
     FieldId::BranchName,
     FieldId::BranchRename,
     FieldId::RemoteName,
@@ -747,6 +777,7 @@ pub(crate) const ALL_FIELD_IDS: &[FieldId] = &[
     FieldId::ProxyHttpUrl,
     FieldId::ProxyHttpsUrl,
     FieldId::ProxySocks5Url,
+    FieldId::ProxyExclusions,
     FieldId::GitConfigUserName,
     FieldId::GitConfigUserEmail,
     FieldId::GitConfigDefaultBranch,
@@ -818,6 +849,7 @@ struct OAuthLoginFlowState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsCategory {
     Credentials,
+    Ssh,
     /// Git 配置：全局 / 当前仓库双作用域读写 user.name 等配置项。
     GitConfig,
     Proxy,
@@ -860,6 +892,7 @@ impl CheckoutTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DialogState {
     CloneRepo,
+    RemoteDevice,
     #[cfg(windows)]
     ConfirmInitDirectory { request_id: u64, path: PathBuf },
     CreateBranch,
@@ -2008,7 +2041,9 @@ impl BrowseState {
 #[derive(Clone, Debug)]
 struct RepoTabState {
     pub(crate) id: RepoTabId,
+    /// 只供本机 Git 和文件系统使用。远程标签只持有设备端位置。
     pub(crate) repo_path: Option<PathBuf>,
+    remote_workspace: Option<repository_remote::RemoteTab>,
     pub(crate) snapshot: Option<RepositorySnapshot>,
     /// 提交草稿及其编辑身份随仓库保存，后台事件不能写入前台仓库。
     pub(crate) commit_message: TextFieldState,
@@ -2097,6 +2132,7 @@ impl RepoTabState {
         Self {
             id,
             repo_path,
+            remote_workspace: None,
             snapshot: None,
             commit_message,
             amend_mode: false,
@@ -2156,6 +2192,9 @@ impl RepoTabState {
     }
 
     fn display_name(&self) -> String {
+        if let Some(remote) = &self.remote_workspace {
+            return remote.location.name().to_owned();
+        }
         self.repo_path
             .as_ref()
             .and_then(|path| path.file_name())
@@ -2165,6 +2204,9 @@ impl RepoTabState {
     }
 
     fn path_key(&self) -> Option<String> {
+        if let Some(remote) = &self.remote_workspace {
+            return Some(remote.location.key());
+        }
         self.repo_path
             .as_ref()
             .map(|path| normalize_repo_path(path))
@@ -2476,6 +2518,7 @@ pub(crate) enum UiEvent {
     #[cfg(windows)]
     ExplorerMenuUpdated(system_integration::MenuResult),
     SshUi(repository_ssh_ui::SshUiEvent),
+    RemoteWorkspace(Box<repository_remote::RemoteEvent>),
     /// Git 配置页加载完成（request_id 代际守卫，迟到结果丢弃）。
     GitConfigLoaded {
         request_id: u64,
@@ -2570,7 +2613,7 @@ pub(crate) enum UiEvent {
     HistoryCommitsLoaded {
         tab_id: RepoTabId,
         commits: Vec<CommitInfo>,
-        refs_cache: HistoryRefsCache,
+        refs_cache: Option<HistoryRefsCache>,
         append: bool,
         has_more: bool,
         scope: HistoryScope,
@@ -3184,10 +3227,7 @@ impl TabCredentialProvider {
             return stored.credential.clone();
         };
 
-        let proxy_url = self
-            .proxy_settings
-            .proxy_url_for_target("https://gitee.com/");
-        match oauth::gitee_refresh_via_broker(proxy_url, &payload.refresh_token) {
+        match oauth::gitee_refresh_via_broker(&self.proxy_settings, &payload.refresh_token) {
             Ok(refreshed) => {
                 let new_token = refreshed.access_token;
                 // 写回新令牌 + 更新续期材料（refresh_token 可能轮换，以响应为准；
@@ -3260,7 +3300,8 @@ impl TabCredentialProvider {
                 }
             }
             Err(error) => {
-                tracing::warn!("Gitee 令牌自动续期失败：{error}");
+                // broker 的原始错误可能回显敏感字段，日志不记录响应正文。
+                tracing::warn!("Gitee 令牌自动续期失败");
                 send_ui_event(
                     &self.tx,
                     UiEvent::GiteeTokenRefreshed {
@@ -3669,6 +3710,8 @@ pub(crate) struct RepositoryView {
     storage: Arc<khaslana::AppStorage>,
     credential_store: Arc<KeyringCredentialStore>,
     ssh_ui: repository_ssh_ui::SshUiState,
+    device_dialog: device_dialog::DeviceDialogState,
+    remote_workspaces: repository_remote::RemoteWorkspaces,
     remote_credential_bindings: Arc<Mutex<RemoteCredentialBindings>>,
     credential_records: Vec<CredentialRecord>,
     pub(crate) workflow_templates: Vec<WorkflowTemplateItem>,
@@ -3887,6 +3930,7 @@ pub(crate) struct RepositoryView {
     proxy_http_url: TextFieldState,
     proxy_https_url: TextFieldState,
     proxy_socks5_url: TextFieldState,
+    proxy_exclusions: TextFieldState,
     /// 设置中心「Git 配置」页的表单与作用域状态（跨仓库偏好放 RepositoryView，
     /// 切换仓库/作用域时经 reload 重置，不污染其他仓库）。
     pub(crate) git_config_ui: git_config_view::GitConfigUiState,
@@ -4114,7 +4158,7 @@ impl Render for RepositoryView {
                     && !shift
                     && key == "f"
                     && this.recording_shortcut.is_none()
-                    && this.main_mode == MainMode::Browse
+                    && !this.is_remote_workspace() && this.main_mode == MainMode::Browse
                     && this.top_overlay_kind() == TopOverlayKind::None
                     && !(this.browse.list_mode == BrowseListMode::Compare
                         && this.ai_review_expanded)
@@ -4127,7 +4171,7 @@ impl Render for RepositoryView {
                     && !control
                     && !alt
                     && this.recording_shortcut.is_none()
-                    && this.main_mode == MainMode::Browse
+                    && !this.is_remote_workspace() && this.main_mode == MainMode::Browse
                     && this.browse.code_search.open
                     && this.top_overlay_kind() == TopOverlayKind::None
                 {
@@ -4729,6 +4773,7 @@ fn periodic_update_found_toast(known_version: Option<&str>, found_version: &str)
     Some(ui_encode(app_messages::UPDATE_NEW, &[("version", found_version)]))
 }
 
+#[cfg(test)]
 fn dedupe_repo_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = BTreeSet::new();
     paths
@@ -4746,6 +4791,7 @@ pub(crate) enum RepoSwitcherAction {
     Clone,
     /// 打开本地仓库，排第三。
     Open,
+    ConnectDevice,
 }
 
 /// 仓库切换下拉里的一个仓库行（“打开项目”或“最近的项目”区共用）。
@@ -4785,7 +4831,7 @@ pub(crate) struct RepoSwitcherRecentInput {
 /// 仓库切换下拉的三区结果。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RepoSwitcherSections {
-    /// 固定功能区：新建、克隆、打开。
+    /// 固定功能区：新建、克隆、打开、连接设备。
     pub actions: Vec<RepoSwitcherAction>,
     /// “打开项目”区：活动仓库置顶，其余已打开 tab 按最后活动时间倒序。
     pub open: Vec<RepoSwitcherRepo>,
@@ -4807,6 +4853,7 @@ pub(crate) fn build_repo_switcher_sections(
         RepoSwitcherAction::Create,
         RepoSwitcherAction::Clone,
         RepoSwitcherAction::Open,
+        RepoSwitcherAction::ConnectDevice,
     ];
 
     // 活动仓库置顶，其余按最后活动时间倒序。
@@ -5015,7 +5062,7 @@ fn register_shortcut_listeners(cx: &mut App, weak: WeakEntity<RepositoryView>) {
         let weak = weak.clone();
         move |_a: &ShortcutRefresh, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if this.settings_center.is_some() {
+                if !this.allow_workspace_shortcut(ShortcutAction::Refresh, cx) {
                     return;
                 }
                 this.refresh();
@@ -5027,7 +5074,7 @@ fn register_shortcut_listeners(cx: &mut App, weak: WeakEntity<RepositoryView>) {
         let weak = weak.clone();
         move |_a: &ShortcutFetch, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if this.settings_center.is_some() {
+                if !this.allow_workspace_shortcut(ShortcutAction::Fetch, cx) {
                     return;
                 }
                 this.fetch();
@@ -5039,7 +5086,7 @@ fn register_shortcut_listeners(cx: &mut App, weak: WeakEntity<RepositoryView>) {
         let weak = weak.clone();
         move |_a: &ShortcutPull, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if this.settings_center.is_some() {
+                if !this.allow_workspace_shortcut(ShortcutAction::Pull, cx) {
                     return;
                 }
                 this.open_remote_branch_operation(RemoteBranchOperationKind::Pull);
@@ -5051,7 +5098,7 @@ fn register_shortcut_listeners(cx: &mut App, weak: WeakEntity<RepositoryView>) {
         let weak = weak.clone();
         move |_a: &ShortcutPush, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if this.settings_center.is_some() {
+                if !this.allow_workspace_shortcut(ShortcutAction::Push, cx) {
                     return;
                 }
                 this.open_remote_branch_operation(RemoteBranchOperationKind::Push);
@@ -5063,7 +5110,7 @@ fn register_shortcut_listeners(cx: &mut App, weak: WeakEntity<RepositoryView>) {
         let weak = weak.clone();
         move |_a: &ShortcutOpenStash, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if this.settings_center.is_some() {
+                if !this.allow_workspace_shortcut(ShortcutAction::OpenStash, cx) {
                     return;
                 }
                 this.open_stash_dialog();
@@ -5075,7 +5122,7 @@ fn register_shortcut_listeners(cx: &mut App, weak: WeakEntity<RepositoryView>) {
         let weak = weak.clone();
         move |_a: &ShortcutOpenSubmodule, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if this.settings_center.is_some() {
+                if !this.allow_workspace_shortcut(ShortcutAction::OpenSubmodule, cx) {
                     return;
                 }
                 this.open_submodule_manager();
@@ -5088,6 +5135,9 @@ fn register_shortcut_listeners(cx: &mut App, weak: WeakEntity<RepositoryView>) {
         move |_a: &ShortcutOpenSettings, cx| {
             // 设置中心已打开时按设置快捷键 -> 关闭（toggle 语义）；否则打开。
             let _ = weak.update(cx, |this, cx| {
+                if matches!(this.active_dialog, Some(DialogState::RemoteDevice | DialogState::VerifySshHost { .. })) {
+                    return;
+                }
                 if this.settings_center.is_some() {
                     this.close_settings_center();
                 } else {
@@ -5101,7 +5151,7 @@ fn register_shortcut_listeners(cx: &mut App, weak: WeakEntity<RepositoryView>) {
         let weak = weak.clone();
         move |_a: &ShortcutSwitchToWorktree, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if this.settings_center.is_some() {
+                if !this.allow_workspace_shortcut(ShortcutAction::SwitchToWorktree, cx) {
                     return;
                 }
                 this.set_main_mode(MainMode::Worktree);
@@ -5113,7 +5163,7 @@ fn register_shortcut_listeners(cx: &mut App, weak: WeakEntity<RepositoryView>) {
         let weak = weak.clone();
         move |_a: &ShortcutSwitchToHistory, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if this.settings_center.is_some() {
+                if !this.allow_workspace_shortcut(ShortcutAction::SwitchToHistory, cx) {
                     return;
                 }
                 this.set_main_mode(MainMode::History);
@@ -5125,7 +5175,7 @@ fn register_shortcut_listeners(cx: &mut App, weak: WeakEntity<RepositoryView>) {
         let weak = weak.clone();
         move |_a: &ShortcutSwitchToWorkflow, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if this.settings_center.is_some() {
+                if !this.allow_workspace_shortcut(ShortcutAction::SwitchToWorkflow, cx) {
                     return;
                 }
                 this.set_main_mode(MainMode::Workflow);
@@ -5137,7 +5187,7 @@ fn register_shortcut_listeners(cx: &mut App, weak: WeakEntity<RepositoryView>) {
         let weak = weak.clone();
         move |_a: &ShortcutOpenInExplorer, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if this.settings_center.is_some() {
+                if !this.allow_workspace_shortcut(ShortcutAction::OpenInExplorer, cx) {
                     return;
                 }
                 this.open_repo_in_explorer(cx);
@@ -5148,7 +5198,7 @@ fn register_shortcut_listeners(cx: &mut App, weak: WeakEntity<RepositoryView>) {
         let weak = weak.clone();
         move |_a: &ShortcutOpenRemoteInBrowser, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if this.settings_center.is_some() {
+                if !this.allow_workspace_shortcut(ShortcutAction::OpenRemoteInBrowser, cx) {
                     return;
                 }
                 this.open_remote_in_browser(cx);
@@ -5161,7 +5211,7 @@ fn register_shortcut_listeners(cx: &mut App, weak: WeakEntity<RepositoryView>) {
         let weak = weak.clone();
         move |a: &RunWorkflowShortcut, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if this.settings_center.is_some() || this.active_dialog.is_some() {
+                if this.active_dialog.is_some() || !this.allow_workspace_shortcut(ShortcutAction::SwitchToWorkflow, cx) {
                     return;
                 }
                 this.trigger_workflow_shortcut(a.file.clone(), a.background, cx);
