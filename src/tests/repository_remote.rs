@@ -1,4 +1,5 @@
 use super::*;
+use khaslana::remote_workspace::DeviceRouteKind;
 
 fn location(device: &str, root: &str) -> RemoteLocation {
     RemoteLocation {
@@ -324,21 +325,63 @@ fn a_replaced_directory_session_cannot_apply_a_listing_or_lose_the_typed_path(cx
 }
 
 #[gpui::test]
-fn http_only_reconnect_and_invalid_config_never_start_authentication(cx: &mut gpui::TestAppContext) {
+fn reconnect_reuses_the_same_http_tunnel_or_manual_direct_session(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        for (url, enabled, kind) in [
+            ("http://proxy.invalid:8080", true, DeviceRouteKind::Http),
+            ("https://proxy.invalid:8443", true, DeviceRouteKind::Https),
+            ("http://proxy.invalid:8080", false, DeviceRouteKind::Manual),
+        ] {
+            let entity = cx.new(RepositoryView::in_memory_for_test);
+            entity.update(cx, |view, _| {
+                let mut saved = profile("nas");
+                saved.use_proxy = enabled;
+                view.remote_workspaces.devices.push(saved.clone());
+                view.proxy_settings.mode = NetworkProxyMode::Custom;
+                view.proxy_settings.custom.https_proxy = url.into();
+                let mut live = session(14, saved.clone());
+                live.route = DeviceProxy::resolve(&view.proxy_settings).unwrap().route(&saved.host, enabled).unwrap();
+                view.remote_workspaces.connections.insert(saved.id.clone(), live);
+                view.open_remote_location(location("nas", "/repo"));
+                assert_eq!(view.device_dialog.route().unwrap().kind(), kind);
+                assert_eq!(view.device_dialog.reconnect_root.as_deref(), Some("/repo"));
+                assert!(view.device_dialog.busy && !view.can_change_device_proxy());
+                // 只接收复用结果，不向模拟会话派发后续的 Git 命令。
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    if let Ok(UiEvent::RemoteWorkspace(event)) = view.rx.try_recv() {
+                        let RemoteEvent::Device { id, result, .. } = *event else { panic!("应收到设备回复") };
+                        assert_eq!(id, view.remote_workspaces.dialog_task.as_ref().unwrap().0);
+                        let device::DeviceReply::Connected { connection, .. } = result.unwrap() else { panic!("应复用会话") };
+                        assert_eq!(connection.id, 14);
+                        assert_eq!(connection.profile, saved);
+                        assert_eq!(connection.route.kind(), kind);
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+        }
+    });
+}
+
+#[gpui::test]
+fn changed_proxy_credentials_and_invalid_config_stop_shortcut_reconnect(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
         let entity = cx.new(RepositoryView::in_memory_for_test);
         entity.update(cx, |view, _| {
-            let mut saved = profile("nas");
-            saved.use_proxy = false;
+            let saved = profile("nas");
             view.remote_workspaces.devices.push(saved.clone());
             view.proxy_settings.mode = NetworkProxyMode::Custom;
-            view.proxy_settings.custom.https_proxy = "http://proxy.invalid:8080".into();
+            view.proxy_settings.custom.https_proxy = "https://user:first@proxy.invalid:8443".into();
             let mut live = session(14, saved.clone());
-            live.route = DeviceProxy::resolve(&view.proxy_settings).unwrap().route(&saved.host, false).unwrap();
+            live.route = DeviceProxy::resolve(&view.proxy_settings).unwrap().route(&saved.host, true).unwrap();
             view.remote_workspaces.connections.insert(saved.id.clone(), live);
+            view.proxy_settings.custom.https_proxy = "https://user:second@proxy.invalid:8443".into();
             view.open_remote_location(location("nas", "/repo"));
-            assert_eq!(view.device_dialog.route().unwrap().kind(), DeviceRouteKind::Unsupported);
-            assert_eq!(view.device_dialog.reconnect_root.as_deref(), Some("/repo"));
+            assert_eq!(view.device_dialog.route().unwrap().kind(), DeviceRouteKind::Https);
+            assert_eq!(khaslana::ui_i18n::message_key(view.device_dialog.notice.as_deref().unwrap()).as_deref(), Some(messages::ROUTE_CHANGED.key));
             assert!(!view.device_dialog.busy && view.remote_workspaces.dialog_task.is_none());
             assert!(view.can_change_device_proxy() && view.device_connected("nas"));
             view.proxy_settings.mode = NetworkProxyMode::Unavailable;

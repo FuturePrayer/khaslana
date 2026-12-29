@@ -1,17 +1,37 @@
 //! 应用内 HTTP 请求共用的代理与跳转约束。所有请求显式指定线路，关闭 ureq 自动跳转。
+use std::sync::Arc;
 use std::time::Duration;
 
 use ureq::http::{Method, Response, header::LOCATION};
 use url::Url;
 
-use super::{NetworkProxySettings, error as invalid};
+mod connector;
+pub(crate) use connector::{git_agent, into_tunnel_error, proxied_agent};
+
+use super::{NetworkProxySettings, error as invalid, tunnel};
 use crate::types::{GitError, Result, domain_ui_resources as messages};
 use crate::ui_i18n::LocalizedMessage;
 
 // 与 ureq 原先的默认上限一致。相对地址、循环以及跨站跳转共用这一计数。
 const MAX_REDIRECTS: usize = 10;
 
-type AgentBuilder = ureq::config::ConfigBuilder<ureq::typestate::AgentScope>;
+type ConfigBuilder = ureq::config::ConfigBuilder<ureq::typestate::AgentScope>;
+
+/// 调用方只配置请求参数，选路和跳转策略在生成 Agent 前统一落实。
+pub struct AgentBuilder {
+    route: Option<(Arc<tunnel::Proxy>, ureq::Proxy)>,
+}
+
+impl AgentBuilder {
+    pub fn build(self, configure: impl FnOnce(ConfigBuilder) -> ConfigBuilder) -> ureq::Agent {
+        let config = configure(ureq::Agent::config_builder()).max_redirects(0);
+        match self.route {
+            Some((proxy, marker)) => proxied_agent(proxy, config.proxy(Some(marker)).build()),
+            None => config.proxy(None).build().new_agent(),
+        }
+    }
+}
+
 pub type HttpResponse = Response<ureq::Body>;
 pub type HttpResult = std::result::Result<HttpResponse, RequestError>;
 
@@ -27,21 +47,42 @@ impl From<GitError> for RequestError {
 }
 
 impl From<ureq::Error> for RequestError {
-    fn from(error: ureq::Error) -> Self { Self::Transport(error) }
+    fn from(error: ureq::Error) -> Self { Self::Transport(application_error(error)) }
+}
+
+// 仅 Git 调用方需要取回隧道原错。保留应用的超时阶段、网络错误类别和重试语义。
+fn application_error(error: ureq::Error) -> ureq::Error {
+    if let Some(phase) = connector::tunnel_timeout(&error) {
+        return ureq::Error::Timeout(phase);
+    }
+    match into_tunnel_error(error) {
+        Ok(GitError::Io(error)) => ureq::Error::Io(error.kind().into()),
+        Ok(error) if error.is_message(messages::PROXY_DNS.key) => ureq::Error::HostNotFound,
+        Ok(error) if error.is_message(messages::PROXY_TLS.key) => ureq::Error::Tls("TLS"),
+        Ok(error) if error.is_message(messages::PROXY_AUTH.key) => {
+            ureq::Error::Io(std::io::ErrorKind::PermissionDenied.into())
+        }
+        Ok(_) => ureq::Error::ConnectionFailed,
+        Err(error) => error,
+    }
 }
 
 /// 只有选路明确返回 None 才可直连。不能保留 ureq 默认的环境代理或 NO_PROXY。
 pub(crate) fn agent_builder(proxy_url: Option<&str>) -> Result<AgentBuilder> {
-    let builder = ureq::Agent::config_builder().max_redirects(0);
-    Ok(match proxy_url {
-        None => builder.proxy(None),
-        Some(url) => {
-            // 兼容入口仍能直接传入代理 URL。ureq 会为缺失协议或无法解析的端口套用默认值。
-            super::validate_system_proxy(url).map_err(|_| invalid(messages::HTTP_INVALID_PROXY))?;
-            let proxy = ureq::Proxy::new(url).map_err(|_| invalid(messages::HTTP_INVALID_PROXY))?;
-            builder.proxy(Some(proxy))
-        }
-    })
+    let Some(value) = proxy_url else { return Ok(AgentBuilder { route: None }); };
+    let invalid_proxy = || invalid(messages::HTTP_INVALID_PROXY);
+    let proxy = tunnel::Proxy::parse(value).map_err(|_| invalid_proxy())?;
+    // 标记只供 ureq 跳过提前解析、区分连接池和判定下载失败策略。认证与 DNS 均由隧道负责。
+    let protocol = match proxy.scheme {
+        tunnel::Scheme::Http => ureq::ProxyProtocol::Http,
+        tunnel::Scheme::Https => ureq::ProxyProtocol::Https,
+        tunnel::Scheme::Socks5 => ureq::ProxyProtocol::Socks5,
+        tunnel::Scheme::Socks5h => ureq::ProxyProtocol::Socks5h,
+    };
+    let host = if proxy.host.contains(':') { format!("[{}]", proxy.host) } else { proxy.host.clone() };
+    let marker = ureq::Proxy::builder(protocol).host(&host).port(proxy.port).resolve_target(false)
+        .build().map_err(|_| invalid_proxy())?;
+    Ok(AgentBuilder { route: Some((Arc::new(proxy), marker)) })
 }
 
 pub fn builder_for_target(settings: &NetworkProxySettings, target: &str) -> Result<AgentBuilder> {
@@ -148,23 +189,23 @@ fn download_with(settings: &NetworkProxySettings, target: &str, timeout: Duratio
     mut send: impl FnMut(&ureq::Agent, &str) -> std::result::Result<HttpResponse, ureq::Error>,
 ) -> HttpResult {
     request(target, RedirectPolicy::Download, |url| {
-        let agent = builder_for_target(settings, url)?
-            .timeout_connect(Some(Duration::from_secs(30)))
-            .timeout_recv_response(Some(timeout))
-            .timeout_recv_body(Some(timeout))
-            .timeout_send_body(Some(timeout))
-            .build().new_agent();
+        let agent = builder_for_target(settings, url)?.build(|config| {
+            config.timeout_connect(Some(Duration::from_secs(30)))
+                .timeout_recv_response(Some(timeout))
+                .timeout_recv_body(Some(timeout))
+                .timeout_send_body(Some(timeout))
+        });
         let error = match send(&agent, url) {
             Ok(response) if response.status().is_success() || response.status().is_redirection() => return Ok(response),
             Ok(response) => ureq::Error::StatusCode(response.status().as_u16()),
-            Err(error) => error,
+            Err(error) => application_error(error),
         };
         // 代理连接失败不可触发另一个可能直连的源。源站明确返回 HTTP 错误则保留原换源逻辑。
         if agent.config().proxy().is_some() && !matches!(error, ureq::Error::StatusCode(code) if code != 407) {
             return Err(GitError::Localized(LocalizedMessage::new(messages::HTTP_PROXY_FAILED,
                 &[("reason", &safe_error(&error))])).into());
         }
-        Err(error.into())
+        Err(RequestError::Transport(error))
     })
 }
 

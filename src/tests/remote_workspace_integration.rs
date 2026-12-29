@@ -7,7 +7,7 @@ use super::{
     SshConnection,
 };
 use crate::git::remote_workspace::{self as remote, RemoteSnapshot, WriteAction};
-use crate::git::test_support::cli::{cli_init, git};
+use crate::git::test_support::{cli::{cli_init, git}, proxy_tls};
 use crate::proxy::{NetworkProxyMode, NetworkProxySettings};
 use crate::ssh_host_trust::{
     HostTrustDecision, HostTrustProvider, HostTrustRequest, KnownHostStatus, fingerprint,
@@ -19,7 +19,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
@@ -97,6 +98,7 @@ fn remote_workspace_integration_loopback() {
     for key in dirs {
         child.env(key, home.path());
     }
+    proxy_tls::configure(&mut child, home.path());
     assert!(child.status().unwrap().success(), "隔离回环测试失败");
 }
 
@@ -339,7 +341,7 @@ fn run_isolated(home: &Path) {
         encode(&proxy_user),
         encode(&proxy_password)
     );
-    socks_round_trip(
+    proxy_round_trip(
         &server, &db, &device, &password, &trust, &authority, windows,
     );
     assert!(db.load_ssh_host_pin(HOST, proxy_port).unwrap().is_none());
@@ -379,7 +381,103 @@ fn run_isolated(home: &Path) {
     );
 }
 
-fn socks_round_trip(
+#[derive(Clone, Copy)]
+pub(super) enum ProxyReply {
+    Forward,
+    AuthRequired,
+    Forbidden,
+    InvalidTls,
+}
+
+// 只放行本次测试指定的回环端口，绝不按 CONNECT 请求提供的地址拨号。
+pub(super) fn with_connect_proxy<T>(
+    port: u16,
+    reply: ProxyReply,
+    operation: impl FnOnce(&NetworkProxySettings) -> T,
+) -> T {
+    let listener = TcpListener::bind((HOST, 0)).unwrap();
+    let backup = TcpListener::bind((HOST, 0)).unwrap();
+    for socket in [&listener, &backup] {
+        socket.set_nonblocking(true).unwrap();
+    }
+    let mut settings = NetworkProxySettings {
+        mode: NetworkProxyMode::Custom,
+        ..Default::default()
+    };
+    let password = format!("sensitive-{:016x}", getrandom::u64().unwrap());
+    let scheme = if matches!(reply, ProxyReply::InvalidTls) { "https" } else { "http" };
+    settings.custom.http_proxy = format!("{scheme}://user%40proxy:{password}@{}", listener.local_addr().unwrap());
+    settings.custom.https_proxy = format!("http://{}", backup.local_addr().unwrap());
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut client = loop {
+                match listener.accept() {
+                    Ok((client, _)) => break client,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("未收到设备代理连接 {e}"),
+                }
+            };
+            let timeout = Some(Duration::from_secs(10));
+            client.set_nonblocking(false).unwrap();
+            client.set_read_timeout(timeout).unwrap();
+            client.set_write_timeout(timeout).unwrap();
+            if matches!(reply, ProxyReply::InvalidTls) {
+                // HTTPS 代理必须先发 TLS ClientHello，不能以明文发送 CONNECT 或认证。
+                let mut record = [0; 5];
+                client.read_exact(&mut record).unwrap();
+                assert_eq!(&record[..2], &[0x16, 0x03]);
+                let size = u16::from_be_bytes([record[3], record[4]]) as usize;
+                let mut hello = vec![0; size];
+                client.read_exact(&mut hello).unwrap();
+                assert_eq!(hello.first(), Some(&1));
+                client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").unwrap();
+                return;
+            }
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                assert!(header.len() < 8192);
+                let mut byte = [0];
+                client.read_exact(&mut byte).unwrap();
+                header.push(byte[0]);
+            }
+            let header = std::str::from_utf8(&header).unwrap();
+            assert!(header.starts_with(&format!("CONNECT {HOST}:{port} HTTP/1.1\r\n")));
+            let auth = format!("Basic {}", STANDARD.encode(format!("user@proxy:{password}")));
+            assert!(header.lines().any(|line| line.split_once(':').is_some_and(|(key, value)| {
+                key.eq_ignore_ascii_case("Proxy-Authorization") && value.trim() == auth
+            })));
+            match reply {
+                ProxyReply::AuthRequired => client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n").unwrap(),
+                ProxyReply::Forbidden => client.write_all(b"HTTP/1.1 403 sensitive-detail\r\nContent-Length: 0\r\n\r\n").unwrap(),
+                ProxyReply::InvalidTls => unreachable!(),
+                ProxyReply::Forward => {
+                    let server = TcpStream::connect((HOST, port)).unwrap();
+                    server.set_read_timeout(timeout).unwrap();
+                    server.set_write_timeout(timeout).unwrap();
+                    client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").unwrap();
+                    let relay = |mut from: &TcpStream, mut to: &TcpStream| {
+                        let _ = io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(Shutdown::Write);
+                    };
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| relay(&client, &server));
+                        relay(&server, &client);
+                    });
+                }
+            }
+        });
+        operation(&settings)
+    });
+    for socket in [&listener, &backup] {
+        assert_eq!(socket.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+    result
+}
+
+fn proxy_round_trip(
     server: &Server,
     db: &AppStorage,
     device: &DeviceProfile,
@@ -396,22 +494,34 @@ fn socks_round_trip(
     let mut login = device.clone();
     let cancel = || Arc::new(AtomicBool::new(false));
     let stats = || server.request(json!({"op": "stats"}));
+    let check_connect = |kind| {
+        with_connect_proxy(device.port, ProxyReply::Forward, |settings| {
+            proxy_tls::with_route(settings, device.port, |proxy, _| {
+                let route = DeviceProxy::resolve(proxy).unwrap().route(HOST, true).unwrap();
+                assert_eq!(route.kind(), kind);
+                // 通过 CONNECT 后仍须命中此前为设备保存的主机密钥。
+                let conn = SshConnection::connect(device, password, proxy, direct, cancel(), db).unwrap();
+                assert_eq!(conn.is_windows(), windows);
+                assert_eq!(direct.prompts.load(Ordering::SeqCst), 2);
+                assert!(db.load_ssh_host_pin(HOST, route.proxy().unwrap().port).unwrap().is_none());
+                server.permit(test_command(windows, "", Some(&["--version"]), &[]));
+                let output = conn.git("", &["--version"], &[]).unwrap();
+                assert_eq!(output.status, 0);
+                assert!(output.stdout.starts_with(b"git version "));
+            });
+        });
+    };
+    check_connect(DeviceRouteKind::Http);
+    proxy_tls::with_https(false, || check_connect(DeviceRouteKind::Https));
     settings.custom.https_proxy = format!("https://{authority}");
-    let route = DeviceProxy::resolve(&settings)
-        .unwrap()
-        .route(HOST, true)
-        .unwrap();
-    assert_eq!(route.kind(), DeviceRouteKind::Unsupported);
-    let blocked = SshConnection::connect(&login, password, &settings, direct, cancel(), db);
-    assert!(
-        matches!(blocked, Err(ref e) if e.is_message(crate::ssh_host_trust::UNSUPPORTED_PROXY.key))
-    );
-    // 只有调用方明确传入核对过的 HTTP(S) 线路，才允许直连已固定密钥的设备。
-    let direct_conn =
-        SshConnection::connect_with_route(&login, password, &route, direct, cancel(), db).unwrap();
+    login.use_proxy = false;
+    let route = DeviceProxy::resolve(&settings).unwrap().route(HOST, login.use_proxy).unwrap();
+    assert_eq!(route.kind(), DeviceRouteKind::Manual);
+    let direct_conn = SshConnection::connect_with_route(&login, password, &route, direct, cancel(), db).unwrap();
     assert_eq!(direct_conn.is_windows(), windows);
     drop(direct_conn);
     assert_eq!(stats()["tunnels"], json!([]));
+    login.use_proxy = true;
 
     let mut observed = Vec::new();
     for (scheme, host, dns) in [

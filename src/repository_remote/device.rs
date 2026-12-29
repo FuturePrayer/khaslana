@@ -192,8 +192,6 @@ impl RepositoryView {
         if !reconnect || self.device_dialog.reconnect_root.is_none() { return; }
         let Some(profile) = self.device_dialog.selected_device() else { return };
         let Ok(route) = self.device_dialog.route() else { return };
-        // 仅 HTTP(S) 时必须先向用户解释将直连，已有会话也不能跳过此步。
-        if route.kind() == DeviceRouteKind::Unsupported { return; }
         let connection = self.remote_connection(&profile.id);
         if connection.is_some_and(|c| !c.matches_login(profile, &route)) {
             self.device_dialog.notice = Some(encode(messages::ROUTE_CHANGED, &[]));

@@ -498,6 +498,10 @@ fn proxy_switch_tracks_actual_route_and_keeps_each_devices_explicit_preference()
     state.select(Some(&device("a")), None);
     state.proxy = Some(Ok(DeviceProxy::resolve(&settings).unwrap()));
     assert_eq!(state.route().unwrap().kind(), DeviceRouteKind::Socks5h);
+    assert_eq!(proxy_switch_value(DeviceRouteKind::Socks5h), Some(true));
+    assert_eq!(proxy_switch_value(DeviceRouteKind::Socks5), Some(true));
+    assert_eq!(proxy_switch_value(DeviceRouteKind::Disabled), None);
+    assert_eq!(proxy_switch_value(DeviceRouteKind::Excluded), None);
     state.set_proxy_preference(false);
     assert_eq!(state.route().unwrap().kind(), DeviceRouteKind::Manual);
     let a = state.profile().unwrap();
@@ -518,12 +522,24 @@ fn proxy_switch_tracks_actual_route_and_keeps_each_devices_explicit_preference()
     state.set_proxy_preference(false);
     assert!(state.profile().unwrap().use_proxy);
     settings.custom.socks5_proxy.clear();
-    settings.custom.http_proxy = "http://proxy.invalid:8080".into();
-    state.select(Some(&a), None);
-    state.proxy = Some(Ok(DeviceProxy::resolve(&settings).unwrap()));
-    assert_eq!(state.route().unwrap().kind(), DeviceRouteKind::Unsupported);
-    state.set_proxy_preference(true);
-    assert!(!state.profile().unwrap().use_proxy);
+    for (url, kind, message) in [
+        ("http://proxy.invalid:8080", DeviceRouteKind::Http, messages::HTTP_CONNECT),
+        ("https://proxy.invalid:8443", DeviceRouteKind::Https, messages::HTTPS_CONNECT),
+    ] {
+        settings.custom.http_proxy = url.into();
+        state.select(Some(&a), None);
+        state.proxy = Some(Ok(DeviceProxy::resolve(&settings).unwrap()));
+        assert_eq!(state.route().unwrap().kind(), DeviceRouteKind::Manual);
+        assert_eq!(proxy_switch_value(DeviceRouteKind::Manual), Some(false));
+        state.set_proxy_preference(true);
+        let route = state.route().unwrap();
+        assert_eq!(route.kind(), kind);
+        assert_eq!(proxy_switch_value(kind), Some(true));
+        assert_eq!(route_description(&route), text(message));
+        assert!(state.profile().unwrap().use_proxy);
+        state.set_proxy_preference(false);
+        assert!(!state.profile().unwrap().use_proxy);
+    }
     settings.mode = NetworkProxyMode::Unavailable;
     state.proxy = Some(DeviceProxy::resolve(&settings).map_err(crate::repository_remote::error_text));
     assert!(state.route().is_err());

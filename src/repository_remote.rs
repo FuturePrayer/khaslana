@@ -4,8 +4,8 @@ use crate::device_dialog::DeviceIntent;
 use crate::remote_workspace_resources as messages;
 use khaslana::git::remote_workspace::{self as git, RemoteRevision, RemoteSnapshot, WriteAction};
 use khaslana::remote_workspace::{
-    DeviceAuth, DeviceProfile, DeviceProxy, DeviceRoute, DeviceRouteKind, DirectoryListing,
-    RemoteLocation, SshConnection,
+    DeviceAuth, DeviceProfile, DeviceProxy, DeviceRoute, DirectoryListing, RemoteLocation,
+    SshConnection,
 };
 use khaslana::ui_i18n::{UiMessage, encode, encode_with_messages};
 use std::sync::atomic::AtomicU64;

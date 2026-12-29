@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::credentials::display_remote_url as display_url;
 use crate::types::{
     BranchInfo, BranchKind, BranchSyncStatus, CommitRefInfo, CommitRefKind, RemoteInfo, StashInfo,
     TagInfo,
@@ -223,16 +224,6 @@ pub fn sync_for_remote(
 }
 
 // 版本校验包含真实 URL 和重写规则，但它们只进入摘要。显示层不接收 URL 凭据。
-fn display_url(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_owned();
-    };
-    let rest = rest.split(['?', '#']).next().unwrap_or_default();
-    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    format!("{scheme}://{host}{path}")
-}
-
 pub(super) struct RemoteConfig {
     pub remotes: Vec<RemoteInfo>,
     pub push_urls: BTreeMap<String, String>,

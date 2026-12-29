@@ -460,7 +460,17 @@ pub const INVALID_SOCKS_CREDENTIALS: UiMessage = UiMessage::new("domain.proxy.in
 pub const INVALID_PROXY_TARGET: UiMessage = UiMessage::new("domain.proxy.invalid_target", "无法确定目标主机，已阻止连接。", "Could not determine the destination host. The connection was blocked.");
 pub const PROXY_EXCLUDED: UiMessage = UiMessage::new("domain.proxy.excluded", "匹配排除规则 {rule}，已直连", "Connected directly under exclusion rule {rule}");
 pub const SYSTEM_PROXY_ROUTE: UiMessage = UiMessage::new("domain.proxy.system_route", "使用系统代理 {url}", "Using system proxy {url}");
-pub const GIT_HTTP_SOCKS_UNSUPPORTED: UiMessage = UiMessage::new("domain.proxy.git_http_socks", "本机 Git 的 HTTP(S) 传输不支持 SOCKS5。请配置 HTTP 代理，或将目标加入排除列表。", "Local Git HTTP(S) transport does not support SOCKS5. Configure an HTTP proxy or exclude this host.");
+pub const INVALID_HTTP_PROXY_CREDENTIALS: UiMessage = UiMessage::new("domain.proxy.invalid_http_credentials", "HTTP 代理认证信息无效。请检查用户名和密码的 URL 编码，用户名不能包含冒号。", "Invalid HTTP proxy credentials. Check the URL encoding of both fields. Usernames cannot contain a colon.");
+pub const PROXY_CONNECT: UiMessage = UiMessage::new("domain.proxy.connect", "无法连接代理，请检查代理地址、端口和网络。", "Could not connect to the proxy. Check its address, port and network.");
+pub const PROXY_AUTH: UiMessage = UiMessage::new("domain.proxy.auth", "代理认证失败，请检查代理用户名、密码和认证方式。", "Proxy authentication failed. Check the proxy username, password and authentication method.");
+pub const PROXY_TUNNEL: UiMessage = UiMessage::new("domain.proxy.tunnel", "代理未能建立到目标的连接，请检查代理协议、目标地址和访问权限。", "The proxy could not establish a tunnel. Check the proxy protocol, destination and access permissions.");
+pub const PROXY_TLS: UiMessage = UiMessage::new("domain.proxy.tls", "无法建立到 HTTPS 代理的安全连接，请检查代理证书和主机名。", "Could not establish a secure connection to the HTTPS proxy. Check its certificate and hostname.");
+pub const PROXY_REJECTED: UiMessage = UiMessage::new("domain.proxy.rejected", "代理拒绝建立隧道（HTTP {status}），请检查代理是否允许访问目标地址和端口。", "The proxy rejected CONNECT (HTTP {status}). Check whether the destination and port are allowed.");
+pub const PROXY_TIMEOUT: UiMessage = UiMessage::new("domain.proxy.timeout", "代理连接超时。", "The proxy connection timed out.");
+pub const PROXY_DNS: UiMessage = UiMessage::new("domain.proxy.dns", "本机无法解析目标域名。需要由代理解析时，请使用 SOCKS5H。", "Local DNS lookup failed for the destination. Use SOCKS5H for proxy-side DNS.");
+pub const GIT_HTTP_FAILED: UiMessage = UiMessage::new("domain.proxy.git_http_failed", "访问 Git 服务器失败（{reason}）。", "The Git request failed ({reason}).");
+pub const GIT_PROXY_REDIRECT: UiMessage = UiMessage::new("domain.proxy.git_redirect", "跳转后的仓库地址使用不同的代理配置。请将远端设为最终地址后重试。", "The redirected repository uses a different proxy configuration. Set the remote to its final URL and try again.");
+pub const CREDENTIAL_NOT_CHALLENGED: UiMessage = UiMessage::new("domain.credential.not_challenged", "仓库允许匿名访问，未能验证所选凭据。请使用需要登录的仓库地址。", "This repository allows anonymous access. To verify the selected credential, use a repository that requires sign-in.");
 pub const GIT_WINHTTP_DIRECT_UNAVAILABLE: UiMessage = UiMessage::new("domain.proxy.winhttp_direct_unavailable", "无法确认 Windows 的 WinHTTP 默认代理已关闭，已阻止本机 Git 直连。请检查 WinHTTP 代理设置。", "Local Git cannot guarantee a direct connection. Check the default Windows WinHTTP proxy settings.");
 pub const USING_CUSTOM_PROXY: UiMessage = UiMessage::new("domain.using_custom_proxy", "使用自定义代理 {url}", "Using custom proxy {url}");
 pub const NO_PROXY: UiMessage = UiMessage::new("domain.no_proxy", "不使用代理", "No proxy");
@@ -1208,7 +1218,17 @@ pub const ALL: &[UiMessage] = &[
     INVALID_PROXY_TARGET,
     PROXY_EXCLUDED,
     SYSTEM_PROXY_ROUTE,
-    GIT_HTTP_SOCKS_UNSUPPORTED,
+    INVALID_HTTP_PROXY_CREDENTIALS,
+    PROXY_CONNECT,
+    PROXY_AUTH,
+    PROXY_TUNNEL,
+    PROXY_TLS,
+    PROXY_REJECTED,
+    PROXY_TIMEOUT,
+    PROXY_DNS,
+    GIT_HTTP_FAILED,
+    GIT_PROXY_REDIRECT,
+    CREDENTIAL_NOT_CHALLENGED,
     GIT_WINHTTP_DIRECT_UNAVAILABLE,
     USING_CUSTOM_PROXY,
     NO_PROXY,

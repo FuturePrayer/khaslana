@@ -77,11 +77,6 @@ pub const MISSING_RAW_KEY: UiMessage = UiMessage::new(
     "SSH 后端未提供支持的原始主机公钥；连接已阻止。",
     "The SSH backend did not provide a supported raw host key; connection blocked.",
 );
-pub const UNSUPPORTED_PROXY: UiMessage = UiMessage::new(
-    "ssh_trust.unsupported_proxy",
-    "内置 SSH 后端不支持当前有效代理；连接已阻止，不会改为直连。",
-    "The built-in SSH backend does not support the effective proxy; connection blocked without falling back to a direct connection.",
-);
 pub const RESOURCES: &[UiMessage] = &[
     INVALID_ENDPOINT,
     REJECTED,
@@ -90,7 +85,6 @@ pub const RESOURCES: &[UiMessage] = &[
     SYSTEM_CHANGED,
     UNSAFE_KNOWN_HOSTS,
     MISSING_RAW_KEY,
-    UNSUPPORTED_PROXY,
 ];
 fn error(message: UiMessage) -> GitError {
     GitError::Localized(LocalizedMessage::new(message, &[]))
@@ -309,56 +303,6 @@ pub fn is_security_error(error: &GitError) -> bool {
 }
 pub fn fingerprint(raw: &[u8]) -> String {
     format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(raw)))
-}
-
-pub fn ensure_supported_proxy(
-    settings: &crate::proxy::NetworkProxySettings,
-    url: Option<&str>,
-) -> Result<()> {
-    ensure_supported_proxy_for_remote(settings, url, None)
-}
-
-pub(crate) fn ensure_supported_proxy_for_remote(
-    settings: &crate::proxy::NetworkProxySettings,
-    url: Option<&str>,
-    remote: Option<&git2::Remote<'_>>,
-) -> Result<()> {
-    settings.validate()?;
-    if let Some(url) = url
-        && SshEndpoint::from_url(url)?.is_some()
-    {
-        // 明确排除的 SSH 主机允许直连，但不能跳过上面的代理配置与地址校验。
-        if settings.exclusion_for_target(url)?.is_some() {
-            return Ok(());
-        }
-        if settings.mode == crate::proxy::NetworkProxyMode::System {
-            let failed = || error(crate::git::transport::SYSTEM_PROXY_FAILED);
-            let (config, name) = match remote {
-                Some(remote) => (
-                    crate::git::transport::remote_config(remote).map_err(|_| failed())?,
-                    remote.name().map_err(|_| failed())?,
-                ),
-                None => (git2::Config::open_default().map_err(|_| failed())?, None),
-            };
-            // 命名远端的代理设置优先，匿名探测和凭据测试仍检查有效的 http.proxy。
-            let key = name.map(|name| format!("remote.{name}.proxy"));
-            for key in key.as_deref().into_iter().chain(["http.proxy"]) {
-                match config.get_string(key) {
-                    Ok(value) if value.is_empty() => break,
-                    Ok(value) => {
-                        crate::proxy::validate_system_proxy(&value)?;
-                        return Err(error(UNSUPPORTED_PROXY));
-                    }
-                    Err(err) if err.code() == git2::ErrorCode::NotFound => {}
-                    Err(_) => return Err(failed()),
-                }
-            }
-        }
-        if settings.proxy_url_for_target(url)?.is_some() {
-            return Err(error(UNSUPPORTED_PROXY));
-        }
-    }
-    Ok(())
 }
 
 pub fn install_certificate_check<'a>(

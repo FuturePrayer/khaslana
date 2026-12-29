@@ -13,10 +13,6 @@ pub(crate) fn validate_system_proxy(value: &str) -> Result<()> {
     parse_proxy(value, ProxyFieldKind::Any).map(|_| ())
 }
 
-pub(crate) fn parse_socks_proxy(value: &str) -> Result<Url> {
-    parse_proxy(value, ProxyFieldKind::Socks5)
-}
-
 pub(super) fn parse_proxy(value: &str, kind: ProxyFieldKind) -> Result<Url> {
     if value.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
         return Err(error(messages::PROXY_URLS_CANNOT_CONTAIN_CONTROL_CHARACTERS_OR_WHITESPACE));
@@ -41,27 +37,24 @@ pub(super) fn parse_proxy(value: &str, kind: ProxyFieldKind) -> Result<Url> {
     if !url.has_host() || url.port() == Some(0) || url.host_str() == Some(".") {
         return Err(invalid());
     }
-    if socks && authority.contains('@') {
-        for part in [url.username(), url.password().unwrap_or_default()] {
+    if authority.contains('@') {
+        for (index, part) in [url.username(), url.password().unwrap_or_default()].into_iter().enumerate() {
             let malformed = part.match_indices('%').any(|(index, _)| {
                 part.as_bytes().get(index + 1..index + 3).is_none_or(|bytes| !bytes.iter().all(u8::is_ascii_hexdigit))
             });
-            if malformed || percent_encoding::percent_decode_str(part).decode_utf8()
-                .map_or(true, |decoded| !(1..=255).contains(&decoded.len()))
-            {
-                return Err(error(messages::INVALID_SOCKS_CREDENTIALS));
+            let decoded = percent_encoding::percent_decode_str(part).decode_utf8();
+            if socks {
+                if malformed || decoded.map_or(true, |s| !(1..=255).contains(&s.len())) {
+                    return Err(error(messages::INVALID_SOCKS_CREDENTIALS));
+                }
+            } else if malformed || decoded.map_or(true, |s| {
+                (index == 0 && (s.is_empty() || s.contains(':'))) || s.chars().any(char::is_control)
+            }) {
+                return Err(error(messages::INVALID_HTTP_PROXY_CREDENTIALS));
             }
         }
     }
     Ok(url)
-}
-
-pub(crate) fn validate_git_http_proxy(value: &str) -> Result<()> {
-    let url = parse_proxy(value, ProxyFieldKind::Any)?;
-    if matches!(url.scheme(), "socks5" | "socks5h") {
-        return Err(error(messages::GIT_HTTP_SOCKS_UNSUPPORTED));
-    }
-    Ok(())
 }
 
 pub(crate) fn ensure_git_http_direct() -> Result<()> {

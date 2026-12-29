@@ -50,15 +50,9 @@ fn list_templates_from_url(
         init.bare(true).object_format(format).no_reinit(true).external_template(false);
         Repository::init_opts(&cache, &init)?
     };
-    let mut remote = repo.remote_anonymous(source_url)?;
-    let actual = remote.url()?;
-    crate::git::transport::check_source(&repo, actual)?;
-    let mut fetch = service.fetch_options_for_remote(None, &remote)?;
-    remote.fetch(
-        &["+refs/heads/main:refs/remotes/origin/main"],
-        Some(&mut fetch),
-        None,
-    ).map_err(crate::git::transport::transfer_error)?;
+    let remote = repo.remote_anonymous(source_url)?;
+    crate::git::transport::check_source(&repo, remote.url()?)?;
+    service.fetch_on_route(None, remote, &["+refs/heads/main:refs/remotes/origin/main"], None, false)?;
     let commit = repo
         .find_reference("refs/remotes/origin/main")?
         .peel_to_commit()?;

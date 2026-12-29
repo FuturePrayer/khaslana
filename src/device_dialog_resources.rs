@@ -35,7 +35,8 @@ pub(crate) const RETRY: UiMessage = UiMessage::new("device_dialog.retry", "重�
 pub(crate) const DIRECT: UiMessage = UiMessage::new("device_dialog.direct", "全局代理已关闭或未配置，将直接连接设备。", "The global proxy is off or not configured. SSH will connect directly.");
 pub(crate) const EXCLUDED: UiMessage = UiMessage::new("device_dialog.excluded", "主机命中排除规则“{rule}”，本次直接连接。", "The host matches the exclusion “{rule}”. SSH will connect directly.");
 pub(crate) const MANUAL: UiMessage = UiMessage::new("device_dialog.manual", "已为此设备关闭代理，将直接连接。", "The proxy is off for this device. SSH will connect directly.");
-pub(crate) const HTTP_ONLY: UiMessage = UiMessage::new("device_dialog.http_only", "设备 SSH 仅支持 SOCKS5 / SOCKS5H。当前仅配置了 HTTP / HTTPS 代理，点击连接将直接访问设备。", "Device SSH supports only SOCKS5 and SOCKS5H. Only HTTP or HTTPS proxies are configured. Select Connect to connect directly.");
+pub(crate) const HTTP_CONNECT: UiMessage = UiMessage::new("device_dialog.http_connect", "通过 HTTP 代理的 CONNECT 隧道连接 SSH。", "SSH will use a CONNECT tunnel through the HTTP proxy.");
+pub(crate) const HTTPS_CONNECT: UiMessage = UiMessage::new("device_dialog.https_connect", "通过 HTTPS 代理的 CONNECT 隧道连接 SSH。", "SSH will use a CONNECT tunnel through the HTTPS proxy.");
 pub(crate) const SOCKS5: UiMessage = UiMessage::new("device_dialog.socks5", "通过 SOCKS5 连接，在本机解析设备域名。", "SSH will use SOCKS5. This computer will resolve the device name.");
 pub(crate) const SOCKS5H: UiMessage = UiMessage::new("device_dialog.socks5h", "通过 SOCKS5H 连接，由代理解析设备域名。", "SSH will use SOCKS5H. The proxy will resolve the device name.");
 pub(crate) const BROWSING: UiMessage = UiMessage::new("device_dialog.browsing", "正在读取远程目录…", "Reading remote directory…");
@@ -63,7 +64,7 @@ pub(crate) const ALL: &[UiMessage] = &[
     NEW, SELECT, ENTRY, NAME, NAME_HINT, HOST, HOST_HINT, PORT, USERNAME, PASSWORD, PASSWORD_HINT,
     KEY, KEY_FILE, KEY_PATH, KEY_REQUIRED, KEY_ENTRY, PASSPHRASE_HINT, SAVED_SECRET,
     REMEMBER_PASSWORD, REMEMBER_PASSPHRASE, ENDPOINT_CHANGED, AUTO_SAVE, CONNECT, PROXY,
-    RESOLVING, RETRY, DIRECT, EXCLUDED, MANUAL, HTTP_ONLY, SOCKS5, SOCKS5H,
+    RESOLVING, RETRY, DIRECT, EXCLUDED, MANUAL, HTTP_CONNECT, HTTPS_CONNECT, SOCKS5, SOCKS5H,
     BROWSING, REMOVING, DISCONNECT, REMOVE, CONFIRM_REMOVE, ROOT, ROOT_HINT, INVALID_PATH,
     GO, BROWSER, CONNECTED_TO, MANUAL_PATH, PATH_REQUIRED, BROWSE_PATH, EDIT, HOME, UP, EMPTY, OPEN,
 ];

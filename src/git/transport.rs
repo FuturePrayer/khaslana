@@ -1,5 +1,13 @@
 //! 传输层共用的对象格式校验及 libgit2 1.9.8 智能推送适配。
 use std::ffi::{CString, c_char, c_int};
+use std::sync::Arc;
+use crate::proxy::tunnel::Proxy;
+use crate::ssh_host_trust::SshEndpoint;
+use zeroize::Zeroizing;
+
+mod http;
+mod operation;
+pub(super) use operation::clone_on_route;
 
 use git2::{Binding, ObjectFormat, PushOptions, Repository};
 
@@ -82,7 +90,11 @@ pub(crate) fn upload(
 ) -> Result<()> {
     let invalid = || GitError::Localized(LocalizedMessage::new(messages::INVALID_PUSH_REQUEST, &[]));
     let (_, target) = refspec.split_once(':').ok_or_else(invalid)?;
-    let protocol = push_protocol(format, remote.pushurl()?.unwrap_or(remote.url()?))?;
+    let protocol = if operation::managed_http() {
+        if format == ObjectFormat::Sha256 { 4 } else { 5 }
+    } else {
+        push_protocol(format, remote.pushurl()?.unwrap_or(remote.url()?))?
+    };
     let mut spec = CString::new(refspec).map_err(|_| invalid())?.into_bytes_with_nul();
     let mut uploaded = 0;
     // 回调、认证上下文、refspec 和远端句柄均覆盖这次同步调用的整个生命周期。
@@ -134,10 +146,80 @@ pub(crate) fn remote_config(remote: &git2::Remote<'_>) -> std::result::Result<gi
     Ok(unsafe { git2::Config::from_raw(config) })
 }
 
-// 自动代理的空结果和显式排除要分开：前者报告直连，后者还要显示命中的规则。
-pub(crate) enum GitRoute {
-    Configured,
-    System(git2::Buf),
+fn failure(message: UiMessage) -> GitError {
+    GitError::Localized(LocalizedMessage::new(message, &[]))
+}
+
+fn is_http(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    })
+}
+
+fn system_git_proxy(remote: &git2::Remote<'_>, url: &str) -> Result<Option<String>> {
+    let failed = || failure(SYSTEM_PROXY_FAILED);
+    if is_http(url) {
+        let proxy = git2::Buf::new();
+        let url = CString::new(url).map_err(|_| failed())?;
+        // 使用拥有此远端的仓库、名称和真实 URL，含 pushurl、路径前缀、空值及 no_proxy。
+        let code = unsafe { klado_http_proxy(proxy.raw(), remote.raw(), url.as_ptr()) };
+        if code != 0 { return Err(failed()); }
+        if proxy.is_empty() { return Ok(None); }
+        return Ok(Some(proxy.as_str().map_err(|_| failed())?.to_owned()));
+    }
+    if SshEndpoint::from_url(url)?.is_none() { return Ok(None); }
+    let config = remote_config(remote).map_err(|_| failed())?;
+    let key = remote.name().map_err(|_| failed())?.map(|name| format!("remote.{name}.proxy"));
+    for key in key.as_deref().into_iter().chain(["http.proxy"]) {
+        match config.get_string(key) {
+            Ok(value) => return Ok((!value.is_empty()).then_some(value)),
+            Err(err) if err.code() == git2::ErrorCode::NotFound => {}
+            Err(_) => return Err(failed()),
+        }
+    }
+    crate::proxy::ssh_environment_proxy()
+}
+
+// 系统模式的 http.<url>.proxy 可以按路径匹配。同源跳转也要按原仓库、原远端名复核。
+#[derive(Clone)]
+struct SystemHttp {
+    repository: Option<std::path::PathBuf>,
+    remote_name: Option<String>,
+}
+
+impl SystemHttp {
+    fn capture(remote: &git2::Remote<'_>) -> Result<Self> {
+        // 仓库归原调用方所有。只复制路径，不把原始指针带入 clone 创建的另一个远端。
+        let owner = unsafe { git_remote_owner(remote.raw()) };
+        let repository = (!owner.is_null()).then(|| {
+            let repo = std::mem::ManuallyDrop::new(unsafe { Repository::from_raw(owner) });
+            repo.path().to_owned()
+        });
+        Ok(Self { repository, remote_name: remote.name()?.map(str::to_owned) })
+    }
+
+    fn verify(&self, url: &str, expected: Option<&Proxy>) -> Result<()> {
+        let repo = self.repository.as_ref().map(Repository::open).transpose()?;
+        let remote = match (&repo, &self.remote_name) {
+            (Some(repo), Some(name)) => repo.find_remote(name)?,
+            (Some(repo), None) => repo.remote_anonymous(url)?,
+            (None, _) => git2::Remote::create_detached(url)?,
+        };
+        let value = system_git_proxy(&remote, url)?.map(Zeroizing::new);
+        let selected = value.as_ref().map(|s| Proxy::parse(s)).transpose()?;
+        if selected.as_ref() != expected { return Err(failure(messages::GIT_PROXY_REDIRECT)); }
+        Ok(())
+    }
+}
+
+// 线路在连接前确定。诊断信息保留脱敏后的快照，不在探测成功后重新读取配置。
+#[derive(Clone)]
+pub(crate) struct GitRoute {
+    proxy: Option<Arc<Proxy>>,
+    ssh: Option<SshEndpoint>,
+    system_description: Option<String>,
+    system_http: Option<SystemHttp>,
+    fixed_http_credential: bool,
 }
 
 impl GitRoute {
@@ -146,82 +228,46 @@ impl GitRoute {
         remote: &git2::Remote<'_>,
         actual_url: &str,
     ) -> Result<Self> {
-        crate::ssh_host_trust::ensure_supported_proxy_for_remote(settings, Some(actual_url), Some(remote))?;
-        if settings.mode != NetworkProxyMode::System || settings.exclusion_for_target(actual_url)?.is_some() {
-            return Ok(Self::Configured);
+        let excluded = settings.exclusion_for_target(actual_url)?.is_some();
+        let system = settings.mode == NetworkProxyMode::System && !excluded;
+        let value = match settings.mode {
+            NetworkProxyMode::Custom if !excluded => settings.custom.proxy_for_remote(Some(actual_url)),
+            NetworkProxyMode::System if !excluded => system_git_proxy(remote, actual_url)?,
+            _ => None,
+        }.map(Zeroizing::new);
+        let value = value.as_ref().map(|v| v.as_str());
+        let proxy = value.map(Proxy::parse).transpose()?.map(Arc::new);
+        if proxy.is_none() && is_http(actual_url) {
+            crate::proxy::ensure_git_http_direct()?;
         }
-        let proxy = git2::Buf::new();
-        if actual_url.split_once("://").is_some_and(|(scheme, _)| {
-            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-        }) {
-            let failed = || GitError::Localized(LocalizedMessage::new(SYSTEM_PROXY_FAILED, &[]));
-            let url = CString::new(actual_url).map_err(|_| failed())?;
-            // 远端句柄携带仓库和名称，推送则显式传入已重写的 pushurl。返回缓冲区
-            // 可能包含认证信息，只做校验和脱敏描述，不透传原生配置错误或代理原文。
-            let code = unsafe { klado_http_proxy(proxy.raw(), remote.raw(), url.as_ptr()) };
-            if code != 0 { return Err(failed()); }
-            if proxy.is_empty() {
-                crate::proxy::ensure_git_http_direct()?;
-            } else {
-                crate::proxy::validate_git_http_proxy(proxy.as_str().map_err(|_| failed())?)?;
-            }
+        let ssh = SshEndpoint::from_url(actual_url)?;
+        if proxy.is_some() && ssh.is_none() && !is_http(actual_url) {
+            return Err(failure(messages::INVALID_PROXY_TARGET));
         }
-        Ok(Self::System(proxy))
+        Ok(Self {
+            proxy, ssh,
+            system_description: system.then(|| crate::proxy::describe_system_route(value)),
+            system_http: (system && is_http(actual_url)).then(|| SystemHttp::capture(remote)).transpose()?,
+            fixed_http_credential: false,
+        })
     }
 
-    pub(crate) fn probe_options(
-        &self,
-        settings: &NetworkProxySettings,
-        actual_url: &str,
-    ) -> Result<Option<git2::ProxyOptions<'static>>> {
-        match self {
-            Self::Configured => settings.proxy_options_for_remote(Some(actual_url)),
-            Self::System(proxy) => {
-                // 固定本次探测已核实的线路，避免读到另一份配置后仍报告旧结果。
-                let mut options = git2::ProxyOptions::new();
-                if !proxy.is_empty() { options.url(proxy.as_str()?); }
-                Ok(Some(options))
-            }
-        }
+    pub(crate) fn for_credential_test(mut self, url: &str) -> Self {
+        self.fixed_http_credential = is_http(url);
+        self
     }
 
-    pub(super) fn describe(&self, settings: &NetworkProxySettings, actual_url: &str) -> Result<String> {
-        match self {
-            Self::Configured => Ok(settings.describe_for_remote(Some(actual_url))),
-            Self::System(proxy) => Ok(crate::proxy::describe_system_route(
-                (!proxy.is_empty()).then_some(proxy.as_str()?),
-            )),
-        }
+    pub(crate) fn describe(&self, settings: &NetworkProxySettings, actual_url: &str) -> Result<String> {
+        Ok(self.system_description.clone().unwrap_or_else(|| settings.describe_for_remote(Some(actual_url))))
+    }
+
+    fn managed_http(&self) -> bool {
+        self.fixed_http_credential || self.system_http.is_some() || (self.proxy.is_some() && self.ssh.is_none())
     }
 }
 
-// connect_auth 无法传 follow_redirects。1.9.8 的 HTTP 和 WinHTTP 后端都用
-// REDIRECT_NONE 禁止换主机，防止沿用原主机的直连、代理或指定的测试凭据。
-pub(crate) fn probe_same_host<T>(
-    remote: git2::Remote<'_>,
-    callbacks: git2::RemoteCallbacks<'_>,
-    proxy: Option<git2::ProxyOptions<'_>>,
-    inspect: impl FnOnce(&git2::Remote<'_>) -> Result<T>,
-) -> Result<T> {
-    let callbacks = Box::new(callbacks);
-    let proxy = proxy.unwrap_or_default();
-    let options = libgit2_sys::git_remote_connect_options {
-        version: 1,
-        callbacks: callbacks.raw(),
-        proxy_opts: proxy.raw(),
-        follow_redirects: libgit2_sys::GIT_REMOTE_REDIRECT_NONE,
-        custom_headers: libgit2_sys::git_strarray { strings: std::ptr::null_mut(), count: 0 },
-    };
-    // 接管句柄并最后声明，确保成功、错误或展开时 Remote::drop 都先断开并释放传输，
-    // 再释放回调 payload 和代理 URL。只借用这些选项，不对其调用 C 端的 dispose。
-    let connection = remote;
-    let code = unsafe {
-        git_remote_connect_ext(connection.raw(), libgit2_sys::GIT_DIRECTION_FETCH, &options)
-    };
-    if code != 0 {
-        return Err(git2::Error::last_error(code).into());
-    }
-    inspect(&connection)
+fn restrict_redirects(settings: &NetworkProxySettings) -> bool {
+    settings.mode != NetworkProxyMode::Disabled && !settings.exclusions.trim().is_empty()
 }
 
 impl GitService {
@@ -244,14 +290,15 @@ impl GitService {
         let actual = remote.url()?;
         let settings = &self.proxy_settings;
         let route = GitRoute::check(settings, proxy_scope.unwrap_or(&remote), actual)?;
-        let proxy = route.probe_options(settings, actual)?;
         let callbacks = self.remote_callbacks_for_url(parent, actual);
-        if settings.mode != NetworkProxyMode::Disabled && !settings.exclusions.trim().is_empty() {
-            return probe_same_host(remote, callbacks, proxy, |remote| inspect(remote, &route));
+        if route.managed_http() || restrict_redirects(settings) {
+            return route.probe_same_host(remote, callbacks, Some(&self.cancelled), |remote| inspect(remote, &route));
         }
-        // 没有排除规则时保留 libgit2 对 http.followRedirects 的默认处理。
-        let mut connection = remote.connect_auth(git2::Direction::Fetch, Some(callbacks), proxy)?;
-        inspect(connection.remote(), &route)
+        // 没有排除规则时保留原生直连对 http.followRedirects 的默认处理。
+        route.run(Some(&self.cancelled), || {
+            let mut connection = remote.connect_auth(git2::Direction::Fetch, Some(callbacks), None)?;
+            inspect(connection.remote(), &route)
+        })
     }
 
     pub(crate) fn source_format(
@@ -267,14 +314,16 @@ impl GitService {
 
     pub(super) fn push_refspec(&self, repo: &Repository, name: &RemoteName, refspec: String) -> Result<()> {
         preflight_worktree_write(repo)?;
-        let _context = self.set_remote_context(repo, name);
+        let operation = self.for_remote(repo, &name.0);
         let remote = repo.find_remote(&name.0)?;
         let url = remote.pushurl()?.unwrap_or(remote.url()?);
         check_source(repo, url)?;
-        GitRoute::check(&self.proxy_settings, &remote, url)?;
+        let route = GitRoute::check(&self.proxy_settings, &remote, url)?;
         let mut options = PushOptions::new();
-        self.proxy_settings.apply_to_push_options(&mut options, Some(url))?;
-        options.remote_callbacks(self.remote_callbacks_for_url(Some(repo), url));
-        upload(&remote, repo.object_format(), &refspec, &options)
+        if restrict_redirects(&self.proxy_settings) {
+            options.follow_redirects(git2::RemoteRedirect::None);
+        }
+        options.remote_callbacks(operation.remote_callbacks_for_url(Some(repo), url));
+        route.run(Some(&self.cancelled), || upload(&remote, repo.object_format(), &refspec, &options))
     }
 }

@@ -154,7 +154,7 @@ impl DeviceDialogState {
 
     fn set_proxy_preference(&mut self, checked: bool) {
         if self.busy || self.confirming_remove || self.stage != DeviceStage::Login
-            || !self.route().is_ok_and(|route| adjustable_route(route.kind())) { return; }
+            || !self.route().is_ok_and(|route| proxy_switch_value(route.kind()).is_some()) { return; }
         if self.endpoint_changed() {
             self.new_endpoint_proxy = checked;
         } else {
@@ -476,8 +476,16 @@ fn device_label(profile: &DeviceProfile) -> String {
     ])
 }
 
-fn adjustable_route(kind: DeviceRouteKind) -> bool {
-    matches!(kind, DeviceRouteKind::Socks5 | DeviceRouteKind::Socks5h | DeviceRouteKind::Manual)
+// 临时直连时禁用开关，不覆盖设备手动选择的偏好。
+fn proxy_switch_value(kind: DeviceRouteKind) -> Option<bool> {
+    match kind {
+        DeviceRouteKind::Disabled | DeviceRouteKind::Excluded => None,
+        DeviceRouteKind::Manual => Some(false),
+        DeviceRouteKind::Http
+        | DeviceRouteKind::Https
+        | DeviceRouteKind::Socks5
+        | DeviceRouteKind::Socks5h => Some(true),
+    }
 }
 
 fn route_description(route: &DeviceRoute) -> String {
@@ -486,7 +494,8 @@ fn route_description(route: &DeviceRoute) -> String {
         DeviceRouteKind::Excluded => return ui_i18n::format(messages::EXCLUDED,
             &[("rule", route.exclusion().unwrap_or_default())]),
         DeviceRouteKind::Manual => messages::MANUAL,
-        DeviceRouteKind::Unsupported => messages::HTTP_ONLY,
+        DeviceRouteKind::Http => messages::HTTP_CONNECT,
+        DeviceRouteKind::Https => messages::HTTPS_CONNECT,
         DeviceRouteKind::Socks5 => messages::SOCKS5,
         DeviceRouteKind::Socks5h => messages::SOCKS5H,
     };
@@ -720,9 +729,9 @@ impl RepositoryView {
 
     fn device_proxy_row(&self, compact: bool, route: Result<DeviceRoute, String>, cx: &mut Context<Self>) -> Div {
         let state = &self.device_dialog;
-        let kind = route.as_ref().ok().map(DeviceRoute::kind);
-        let checked = matches!(kind, Some(DeviceRouteKind::Socks5 | DeviceRouteKind::Socks5h));
-        let disabled = state.busy || !kind.is_some_and(adjustable_route);
+        let value = route.as_ref().ok().and_then(|route| proxy_switch_value(route.kind()));
+        let checked = value.unwrap_or(false);
+        let disabled = state.busy || value.is_none();
         let uid = state.name.uid;
         let label = text(messages::PROXY);
         let switch = self.toggle_switch("device-use-proxy", checked, disabled, move |this, checked, _, _| {
@@ -738,7 +747,8 @@ impl RepositoryView {
         div().flex().flex_none().gap_2().min_w(px(0.0))
             .when(compact, |row| row.flex_col()).when(!compact, |row| row.items_center())
             .child(div().flex_none().child(switch))
-            .child(div().min_w(px(0.0)).when(!compact, |item| item.flex_1())
+            .child(div().id("device-proxy-description").role(gpui::Role::Label)
+                .aria_value(description.clone()).min_w(px(0.0)).when(!compact, |item| item.flex_1())
                 .text_size(px(theme::TYPE_BODY)).line_height(px(18.0))
                 .text_color(rgb(theme::CONTENT_SECONDARY))
                 .when(failed, |item| item.child(danger_callout(description.clone())))

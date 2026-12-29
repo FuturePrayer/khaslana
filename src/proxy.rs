@@ -1,8 +1,8 @@
 mod exclusions;
 pub mod http;
+pub(crate) mod tunnel;
 mod validation;
 
-use git2::{FetchOptions, ProxyOptions, PushOptions, RemoteRedirect};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -10,7 +10,7 @@ use crate::ssh_host_trust::SshEndpoint;
 use crate::types::{GitError, Result, domain_ui_resources as messages};
 use crate::ui_i18n::{LocalizedMessage, UiMessage, encode};
 use validation::{ProxyFieldKind, parse_proxy};
-pub(crate) use validation::{ensure_git_http_direct, parse_socks_proxy, validate_git_http_proxy, validate_system_proxy};
+pub(crate) use validation::{ensure_git_http_direct, validate_system_proxy};
 
 /// 仅供新库初始化和手动添加。旧配置缺字段时必须保留原有路由。
 pub const RECOMMENDED_EXCLUSIONS: &str =
@@ -111,55 +111,6 @@ impl NetworkProxySettings {
         Ok(proxy)
     }
 
-    pub fn apply_to_fetch_options<'a>(
-        &self,
-        options: &mut FetchOptions<'a>,
-        remote_url: Option<&str>,
-    ) -> Result<()> {
-        if let Some(proxy) = self.proxy_options_for_remote(remote_url)? {
-            options.proxy_options(proxy);
-        }
-        if self.mode != NetworkProxyMode::Disabled && !self.exclusions.trim().is_empty() {
-            options.follow_redirects(RemoteRedirect::None);
-        }
-        Ok(())
-    }
-
-    pub fn apply_to_push_options<'a>(
-        &self,
-        options: &mut PushOptions<'a>,
-        remote_url: Option<&str>,
-    ) -> Result<()> {
-        if let Some(proxy) = self.proxy_options_for_remote(remote_url)? {
-            options.proxy_options(proxy);
-        }
-        if self.mode != NetworkProxyMode::Disabled && !self.exclusions.trim().is_empty() {
-            options.follow_redirects(RemoteRedirect::None);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn proxy_options_for_remote<'a>(
-        &self,
-        remote_url: Option<&str>,
-    ) -> Result<Option<ProxyOptions<'a>>> {
-        let rules = self.checked_rules()?;
-        let (protocol, host) = target(remote_url.unwrap_or_default())?;
-        let mut options = ProxyOptions::new();
-        if matches!(protocol, RemoteProtocol::Http | RemoteProtocol::Https) {
-            let excluded = host.is_some_and(|h| exclusions::matching_rule(&rules, &h).is_some());
-            if !excluded && self.mode == NetworkProxyMode::System {
-                options.auto();
-            } else if !excluded && let Some(proxy) = self.base_proxy(protocol)? {
-                validate_git_http_proxy(&proxy)?;
-                options.url(&proxy);
-            } else {
-                ensure_git_http_direct()?;
-            }
-        }
-        Ok(Some(options))
-    }
-
     pub fn describe_for_remote(&self, remote_url: Option<&str>) -> String {
         let Some(url) = remote_url else { return encode(messages::NO_PROXY, &[]) };
         if self.mode != NetworkProxyMode::Disabled {
@@ -222,22 +173,50 @@ impl CustomProxySettings {
         self.proxy_for_protocol(target(remote_url?).ok()?.0)
     }
 
+    pub(crate) fn ssh_proxy(&self) -> Option<String> {
+        self.proxy_for_protocol(RemoteProtocol::Ssh)
+    }
+
     fn proxy_for_protocol(&self, protocol: RemoteProtocol) -> Option<String> {
-        let primary = match protocol {
-            RemoteProtocol::Http => self.http_proxy.trim(),
-            RemoteProtocol::Https => self.https_proxy.trim(),
-            RemoteProtocol::Ssh => "",
+        // 顺序只用于选择已填写的字段。选定后连接失败不会尝试其他线路。
+        let (http, https, socks) = (&self.http_proxy, &self.https_proxy, &self.socks5_proxy);
+        let fields = match protocol {
+            RemoteProtocol::Http => [http, socks, https],
+            RemoteProtocol::Https => [https, http, socks],
+            RemoteProtocol::Ssh => [socks, http, https],
             RemoteProtocol::Other => return None,
         };
-        let proxy = if primary.is_empty() { self.socks5_proxy.trim() } else { primary };
-        (!proxy.is_empty()).then(|| proxy.to_owned())
+        fields.into_iter().map(|s| s.trim()).find(|s| !s.is_empty()).map(str::to_owned)
     }
+}
+
+// SSH 在 Git 配置未指定代理时，与设备共用环境变量的协议优先级。
+pub(crate) fn ssh_environment_proxy() -> Result<Option<String>> {
+    let mut selected = None;
+    let mut best = u8::MAX;
+    for key in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
+        match std::env::var(key) {
+            Ok(value) if !value.trim().is_empty() => {
+                let value = value.trim();
+                let url = parse_proxy(value, ProxyFieldKind::Any)?;
+                let rank = match url.scheme() { "http" => 1, "https" => 2, _ => 0 };
+                if rank < best {
+                    selected = Some(value.to_owned());
+                    best = rank;
+                }
+            }
+            Err(std::env::VarError::NotUnicode(_)) => return Err(error(messages::INVALID_PROXY_ADDRESS)),
+            _ => {}
+        }
+    }
+    Ok(selected)
 }
 
 fn system_proxy(protocol: RemoteProtocol) -> Result<Option<String>> {
     let keys = match protocol {
         RemoteProtocol::Https => ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"],
-        RemoteProtocol::Http | RemoteProtocol::Ssh => ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"],
+        RemoteProtocol::Http => ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"],
+        RemoteProtocol::Ssh => return ssh_environment_proxy(),
         RemoteProtocol::Other => return Ok(None),
     };
     for key in keys {

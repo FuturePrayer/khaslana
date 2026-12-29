@@ -1,17 +1,14 @@
 use crate::types::domain_ui_resources;
 use std::path::Path;
 
-#[cfg(windows)]
-use git2::Binding;
-#[cfg(not(windows))]
-use git2::SubmoduleUpdateOptions;
 use git2::build::CheckoutBuilder;
-use git2::{
-    BranchType, Oid, Repository, SubmoduleIgnore, SubmoduleStatus,
-};
+use git2::{Binding, BranchType, Oid, Repository, SubmoduleIgnore, SubmoduleStatus};
 
 mod initial;
 mod preflight;
+#[cfg(test)]
+#[path = "../tests/git/submodule_offline.rs"]
+mod tests;
 
 pub(super) use preflight::{check_index, check_stage_paths, for_each_status, local_source, preflight};
 
@@ -164,8 +161,7 @@ impl GitService {
             let child = submodule.open()?;
             super::open_config::check_other_worktrees(&child)?;
             super::open_config::check_resolved_branch(&child, &child.head()?)?;
-            let _remote_context = self.set_submodule_context(repo, name);
-            self.check_submodule_source(repo, &child, &submodule, name)?;
+            self.for_remote(repo, name).check_submodule_source(repo, &child, &submodule, name)?;
             submodule.init(true)?;
             submodule.sync()?;
         }
@@ -242,9 +238,9 @@ impl GitService {
         submodule: &mut git2::Submodule<'_>,
         name: &str,
     ) -> Result<()> {
-        let _remote_context = self.set_submodule_context(repo, name);
+        let operation = self.for_remote(repo, name);
         if repo.submodule_status(name, SubmoduleIgnore::None)?.is_wd_uninitialized() {
-            return self.initialize_recorded_submodule(repo, submodule, name);
+            return operation.initialize_recorded_submodule(repo, submodule, name);
         }
         // 已有对象仍可直接离线检出。缺少记录提交时，先按子仓库的 insteadOf 验证来源。
         let child = submodule.open()?;
@@ -255,7 +251,7 @@ impl GitService {
             match child.find_commit(pin) {
                 Ok(_) => {}
                 Err(err) if err.code() == git2::ErrorCode::NotFound => {
-                    expected = Some(self.check_submodule_source(repo, &child, submodule, name)?);
+                    expected = Some(operation.check_submodule_source(repo, &child, submodule, name)?);
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -267,43 +263,17 @@ impl GitService {
             // sync 可能改写跟踪远端和条件配置。用同步后的同一个句柄校验、选路、抓取，
             // 避免原生 update 再次查找另一地址却复用这里准备的代理和认证回调。
             let child = submodule.open()?;
-            let mut remote = recorded_fetch_remote(&child)?;
+            let remote = recorded_fetch_remote(&child)?;
             let actual = remote.url()?;
             if actual != expected {
                 return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(
                     SUBMODULE_SOURCE_CHANGED, &[("name", name)],
                 )));
             }
-            let mut options = self.fetch_options_for_remote(Some(repo), &remote)?;
-            remote.fetch(&[] as &[&str], Some(&mut options), None)?;
+            operation.fetch_on_route(Some(repo), remote, &[], None, false)?;
         }
 
-        let mut checkout = CheckoutBuilder::new();
-        checkout.safe();
-        #[cfg(windows)]
-        {
-            let mut raw_options = unsafe { std::mem::zeroed() };
-            super::worktree_compat::raw_git_result(unsafe {
-                libgit2_sys::git_submodule_update_init_options(
-                    &mut raw_options,
-                    libgit2_sys::GIT_SUBMODULE_UPDATE_OPTIONS_VERSION,
-                )
-            })?;
-            raw_options.checkout_opts =
-                super::worktree_compat::checkout_options_preserving_locked_directories(
-                    &mut checkout,
-                )?;
-            raw_options.allow_fetch = 0;
-            super::worktree_compat::raw_git_result(unsafe {
-                libgit2_sys::git_submodule_update(submodule.raw(), 1, &mut raw_options)
-            })?;
-        }
-        #[cfg(not(windows))]
-        {
-            let mut options = SubmoduleUpdateOptions::new();
-            options.allow_fetch(false).checkout(checkout);
-            submodule.update(true, Some(&mut options))?;
-        }
+        update_submodule_offline(submodule)?;
         Ok(())
     }
 
@@ -314,28 +284,21 @@ impl GitService {
         name: &str,
     ) -> Result<Oid> {
         let remote_name = submodule_remote_name(subrepo, name)?;
-        let _remote_context = self.set_submodule_context(parent_repo, name);
-        let mut remote = subrepo.find_remote(&remote_name)?;
+        let operation = self.for_remote(parent_repo, name);
+        let remote = subrepo.find_remote(&remote_name)?;
         let actual = remote.url()?;
         if preflight::local_source(actual)?.is_some_and(|f| f != subrepo.object_format()) {
             return Err(initial::mismatch(name));
         }
-        let branch_name = self.submodule_target_branch(
+        let branch_name = operation.submodule_target_branch(
             parent_repo,
             subrepo,
             name,
             &remote_name,
             &remote,
         )?;
-        let mut options = self.fetch_options_for_remote(Some(parent_repo), &remote)?;
         let refspec = format!("+refs/heads/{branch_name}:refs/remotes/{remote_name}/{branch_name}");
-        remote.fetch(
-            &[refspec.as_str()],
-            Some(&mut options),
-            Some("khaslana submodule fetch"),
-        )?;
-        drop(remote);
-        drop(options);
+        operation.fetch_on_route(Some(parent_repo), remote, &[&refspec], Some("khaslana submodule fetch"), false)?;
 
         let remote_ref = format!("refs/remotes/{remote_name}/{branch_name}");
         let reference = subrepo.find_reference(&remote_ref).map_err(|err| {
@@ -476,6 +439,48 @@ impl GitService {
 
         Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::SUBMODULE_HAS_NO_TRACKING_BRANCH_AND_ITS_REMOTE_DEFAULT_BRANCH_CANNOT_BE_DETERMINED, &[("submodule_name", &format!("{}", submodule_name))])))
     }
+}
+
+fn update_submodule_offline(
+    submodule: &mut git2::Submodule<'_>,
+) -> std::result::Result<(), git2::Error> {
+    use libgit2_sys as raw;
+    use std::ffi::{c_int, c_void};
+
+    // libgit2 1.9.8 重新检查工作目录时，若子模块变成未初始化，已有 URL 即可触发
+    // clone，绕过 allow_fetch。clone 会复制 fetch_opts，在创建传输前拒绝连接。
+    extern "C" fn reject_connection(_: *mut raw::git_remote, _: c_int, _: *mut c_void) -> c_int {
+        raw::GIT_EUSER as c_int
+    }
+
+    let mut options = unsafe { std::mem::zeroed() };
+    let code = unsafe {
+        raw::git_submodule_update_init_options(
+            &mut options,
+            raw::GIT_SUBMODULE_UPDATE_OPTIONS_VERSION,
+        )
+    };
+    if code < 0 {
+        return Err(git2::Error::last_error(code));
+    }
+    let mut checkout = CheckoutBuilder::new();
+    checkout.safe();
+    #[cfg(windows)]
+    {
+        options.checkout_opts =
+            super::worktree_compat::checkout_options_preserving_locked_directories(&mut checkout)?;
+    }
+    #[cfg(not(windows))]
+    unsafe {
+        checkout.configure(&mut options.checkout_opts);
+    }
+    options.allow_fetch = 0;
+    options.fetch_opts.callbacks.remote_ready = Some(reject_connection);
+    let code = unsafe { raw::git_submodule_update(submodule.raw(), 0, &mut options) };
+    if code < 0 {
+        return Err(git2::Error::last_error(code));
+    }
+    Ok(())
 }
 
 fn submodule_state(

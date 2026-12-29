@@ -434,6 +434,92 @@ fn host_key_distinguishes_protocol_families() {
 }
 
 #[test]
+fn ssh_host_scope_matches_aliases_and_scp_by_host_and_port() {
+    for (saved, host_key, same, other_host, other_port) in [
+        (
+            "git+ssh://git@ONE.test:2222/repo",
+            "ssh://one.test:2222",
+            "SSH+GIT://alice@one.test:2222/other",
+            "git+ssh://git@two.test:2222/repo",
+            "git+ssh://git@one.test/repo",
+        ),
+        (
+            "git@[2001:DB8::1]:team/@other.test:repo",
+            "ssh://[2001:db8::1]",
+            "ssh://git@[2001:db8::1]:22/other",
+            "git@[2001:db8::2]:repo",
+            "ssh+git://git@[2001:db8::1]:2222/repo",
+        ),
+    ] {
+        let store = MemoryCredentialStore::new();
+        let record = store
+            .save_record(
+                &request(saved, CredentialType::SSH_KEY),
+                &ssh_credential(CredentialScope::Host, "fixture-key"),
+            )
+            .unwrap();
+        assert_eq!(record.host, host_key);
+        for (url, matches) in [(same, true), (other_host, false), (other_port, false)] {
+            assert_eq!(credential_record_matches_remote_url(&record, url), matches, "{url}");
+            let found = store.get(&request(url, CredentialType::SSH_KEY)).unwrap();
+            assert_eq!(found.is_some(), matches, "{url}");
+        }
+    }
+    assert_eq!(
+        remote_host_key("ssh+git://git@[2001:db8::1]:2222/repo").as_deref(),
+        Some("ssh://[2001:db8::1]:2222")
+    );
+}
+
+#[test]
+fn legacy_ssh_host_keys_are_bound_to_the_saved_remote_and_repaired_on_save() {
+    for (saved, legacy_key, same, different) in [
+        ("git+ssh://one.test/a", "ssh://git+ssh", "git@one.test:b", "ssh://git+ssh/b"),
+        ("ssh+git://two.test/a", "ssh://ssh+git", "ssh://two.test/b", "ssh://ssh+git/b"),
+        ("git@[2001:db8::1]:a", "ssh://[2001", "ssh://[2001:db8::1]/b", "git@[2001:db8::2]:b"),
+        ("ssh://one.test:22/a", "ssh://one.test:22", "git@one.test:b", "ssh://one.test:2222/b"),
+    ] {
+        let store = MemoryCredentialStore::new();
+        let req = request(saved, CredentialType::SSH_KEY);
+        let credential = ssh_credential(CredentialScope::Host, "fixture-key");
+        let mut record = store.save_record(&req, &credential).unwrap();
+        // 模拟旧索引，尤其是协议别名恰好与另一台主机同名的情况。
+        record.host = legacy_key.into();
+        store.index.lock().unwrap()[0] = record.clone();
+        for (url, matches) in [(same, true), (different, false)] {
+            assert_eq!(credential_record_matches_remote_url(&record, url), matches, "{url}");
+            let found = store.get(&request(url, CredentialType::USERNAME)).unwrap();
+            assert_eq!(found.is_some(), matches, "{url}");
+        }
+        let updated = store.save_record(&req, &credential).unwrap();
+        assert_eq!(updated.id, record.id);
+        assert_eq!(updated.host, remote_host_key(same).unwrap());
+    }
+}
+
+#[test]
+fn invalid_ssh_origins_do_not_fall_back_to_scp_or_a_cached_host_key() {
+    let target = "ssh://one.test/repo";
+    for url in [
+        "git+ssh://one.test:0/a",
+        "ssh://one.test:bad/a",
+        "git@[2001:db8::1:a",
+        "git://one.test/a",
+        "C:/repo",
+    ] {
+        assert!(remote_host_key(url).is_none(), "{url}");
+        let record = CredentialRecord {
+            kind: StoredCredentialKind::SshKey,
+            scope: CredentialScope::Host,
+            host: "ssh://one.test".into(),
+            remote_url: url.into(),
+            ..credential_record(None)
+        };
+        assert!(!credential_record_matches_remote_url(&record, target), "{url}");
+    }
+}
+
+#[test]
 fn credential_test_checks_protocol_host_and_port_before_reusing_secrets() {
     use StoredCredentialKind::{HttpsUserPass, SshKey};
     let expected = "https://user@example.test/group/repo";

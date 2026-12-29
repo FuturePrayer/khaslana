@@ -1,4 +1,5 @@
 use super::*;
+use crate::proxy::tunnel::{PROXY_AUTH, PROXY_CONNECT, PROXY_REJECTED, PROXY_TLS, PROXY_TUNNEL};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 fn decode_powershell(command: &str) -> String {
@@ -389,13 +390,10 @@ fn proxy_and_cancel_guards_precede_network_and_authentication() {
         exclusions: String::new(),
         ..Default::default()
     };
-    proxy.custom.https_proxy = "https://sensitive-proxy:sensitive-pass@127.0.0.1".into();
-    let failure = connect(&proxy);
-    assert!(failure.is_message(ssh_host_trust::UNSUPPORTED_PROXY.key));
-    assert!(!format!("{failure:?}").contains("sensitive-"));
+    proxy.custom.https_proxy = format!("https://{}", target.local_addr().unwrap());
     proxy.custom.socks5_proxy = "socks5://sensitive-proxy@127.0.0.1:0".into();
     let failure = connect(&proxy);
-    assert!(!failure.is_message(ssh_host_trust::UNSUPPORTED_PROXY.key));
+    assert_eq!(failure.message_key(), proxy.validate().unwrap_err().message_key());
     assert!(!format!("{failure:?}").contains("sensitive-"));
 
     let snapshot = DeviceProxy::resolve(&NetworkProxySettings::default()).unwrap();
@@ -417,6 +415,53 @@ fn proxy_and_cancel_guards_precede_network_and_authentication() {
         target.accept().unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
+}
+
+#[test]
+fn connect_proxy_errors_never_fall_back_or_disclose_credentials() {
+    use crate::language::Language;
+    use crate::remote_workspace::integration::{ProxyReply, with_connect_proxy};
+    let target = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    target.set_nonblocking(true).unwrap();
+    let device = DeviceProfile {
+        id: "loopback".into(),
+        name: "loopback".into(),
+        host: "127.0.0.1".into(),
+        port: target.local_addr().unwrap().port(),
+        username: "sensitive-ssh-user".into(),
+        auth: DeviceAuth::Password,
+        remember: false,
+        use_proxy: true,
+    };
+    let storage = AppStorage::open_in_memory().unwrap();
+    for (reply, kind, expected) in [
+        (ProxyReply::AuthRequired, DeviceRouteKind::Http, PROXY_AUTH),
+        (ProxyReply::Forbidden, DeviceRouteKind::Http, PROXY_REJECTED),
+        (ProxyReply::InvalidTls, DeviceRouteKind::Https, PROXY_TLS),
+    ] {
+        let failure = with_connect_proxy(device.port, reply, |settings| {
+            let route = DeviceProxy::resolve(settings).unwrap().route(&device.host, true).unwrap();
+            assert_eq!(route.kind(), kind);
+            SshConnection::connect(
+                &device,
+                "sensitive-ssh-password",
+                settings,
+                &ssh_host_trust::RejectHostTrust,
+                Arc::new(AtomicBool::new(false)),
+                &storage,
+            ).err().unwrap()
+        });
+        assert!(failure.is_message(expected.key), "{:?}", failure.message_key());
+        assert!(!format!("{failure:?}").contains("sensitive-"));
+        for language in [Language::ZhCn, Language::En] {
+            let text = failure.display_in(language);
+            assert!(!text.contains("sensitive-"));
+            if expected.key == PROXY_REJECTED.key {
+                assert_eq!(text, crate::ui_i18n::format_in(language, expected, &[("status", "403")]));
+            }
+        }
+        assert_eq!(target.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
 }
 
 #[test]
@@ -479,9 +524,10 @@ fn all_transport_errors_are_localized_without_server_or_credential_data() {
     use crate::language::Language;
     let messages = [
         STALE_ROUTE,
-        tcp::PROXY_CONNECT,
-        tcp::PROXY_AUTH,
-        tcp::PROXY_TUNNEL,
+        PROXY_CONNECT,
+        PROXY_AUTH,
+        PROXY_TUNNEL,
+        PROXY_TLS,
         CONNECT,
         HANDSHAKE,
         AUTH,

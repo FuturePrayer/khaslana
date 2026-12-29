@@ -58,10 +58,14 @@ fn template_fetch_checks_cache_repository_url_rewrites() {
         exclusions: "unrelated.test".into(),
         ..Default::default()
     };
-    settings.custom.socks5_proxy = "socks5://127.0.0.1:1".into();
+    // 只绑定不监听，保留端口直到抓取结束，避免误连本机已有代理。
+    let proxy = tokio::net::TcpSocket::new_v4().unwrap();
+    proxy.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    settings.custom.socks5_proxy = format!("socks5h://{}", proxy.local_addr().unwrap());
     let service = git_support::service().with_proxy_settings(settings);
     let error = list_templates_from_url(&service, target.path(), "templates/repo").unwrap_err();
-    assert!(error.is_message(crate::ssh_host_trust::UNSUPPORTED_PROXY.key));
+    assert!(error.is_message(crate::types::domain_ui_resources::PROXY_CONNECT.key));
+    assert_eq!(cache.refname_to_id("refs/remotes/origin/main").unwrap_err().code(), git2::ErrorCode::NotFound);
 }
 
 #[test]

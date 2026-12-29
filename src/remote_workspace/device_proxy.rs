@@ -1,10 +1,12 @@
 //! 读取系统设置与逐次匹配设备主机分开。输入过程中只使用快照，不能读取 Git 或解析 DNS。
 use crate::{
     GitError, Result,
-    proxy::{NetworkProxyMode, NetworkProxySettings, parse_socks_proxy, validate_system_proxy},
+    proxy::{
+        NetworkProxyMode, NetworkProxySettings,
+        tunnel::{Proxy, Scheme},
+    },
     ui_i18n::{LocalizedMessage, UiMessage},
 };
-use percent_encoding::percent_decode_str;
 use std::{env, fmt, sync::Arc};
 use zeroize::Zeroizing;
 
@@ -23,17 +25,10 @@ pub enum DeviceRouteKind {
     Disabled,
     Excluded,
     Manual,
-    Unsupported,
+    Http,
+    Https,
     Socks5,
     Socks5h,
-}
-
-#[derive(PartialEq, Eq)]
-pub(super) struct SocksProxy {
-    pub(super) host: String,
-    pub(super) port: u16,
-    pub(super) remote_dns: bool,
-    pub(super) credentials: Option<(Zeroizing<String>, Zeroizing<String>)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -41,43 +36,21 @@ enum Route {
     Disabled,
     Excluded(String),
     Manual,
-    Unsupported,
-    Socks(Arc<SocksProxy>),
+    Proxy(Arc<Proxy>),
 }
 
 impl Route {
-    fn socks(value: &str) -> Result<Self> {
-        let url = parse_socks_proxy(value)?;
-        let host = match url.host().ok_or_else(config_error)? {
-            url::Host::Ipv6(ip) => ip.to_string(),
-            other => other.to_string(),
-        };
-        let decode = |value: &str| {
-            percent_decode_str(value)
-                .decode_utf8()
-                .map(|s| Zeroizing::new(s.into_owned()))
-                .map_err(|_| config_error())
-        };
-        let credentials = match url.password() {
-            Some(password) => Some((decode(url.username())?, decode(password)?)),
-            None => None,
-        };
-        Ok(Self::Socks(Arc::new(SocksProxy {
-            host,
-            port: url.port().unwrap_or(1080),
-            remote_dns: url.scheme() == "socks5h",
-            credentials,
-        })))
-    }
-
     fn kind(&self) -> DeviceRouteKind {
         match self {
             Self::Disabled => DeviceRouteKind::Disabled,
             Self::Excluded(_) => DeviceRouteKind::Excluded,
             Self::Manual => DeviceRouteKind::Manual,
-            Self::Unsupported => DeviceRouteKind::Unsupported,
-            Self::Socks(proxy) if proxy.remote_dns => DeviceRouteKind::Socks5h,
-            Self::Socks(_) => DeviceRouteKind::Socks5,
+            Self::Proxy(proxy) => match proxy.scheme {
+                Scheme::Http => DeviceRouteKind::Http,
+                Scheme::Https => DeviceRouteKind::Https,
+                Scheme::Socks5 => DeviceRouteKind::Socks5,
+                Scheme::Socks5h => DeviceRouteKind::Socks5h,
+            },
         }
     }
 }
@@ -119,18 +92,13 @@ impl DeviceProxy {
             NetworkProxyMode::Unavailable => return Err(config_error()),
             NetworkProxyMode::Disabled => Route::Disabled,
             NetworkProxyMode::System => system_proxy()?,
-            NetworkProxyMode::Custom => {
-                let custom = &settings.custom;
-                if !custom.socks5_proxy.trim().is_empty() {
-                    Route::socks(custom.socks5_proxy.trim())?
-                } else if custom.http_proxy.trim().is_empty()
-                    && custom.https_proxy.trim().is_empty()
-                {
-                    Route::Disabled
-                } else {
-                    Route::Unsupported
+            NetworkProxyMode::Custom => match settings.custom.ssh_proxy() {
+                Some(value) => {
+                    let url = Zeroizing::new(value);
+                    Route::Proxy(Arc::new(Proxy::parse(&url)?))
                 }
-            }
+                None => Route::Disabled,
+            },
         };
         // 只保留匹配规则，避免在快照里再存一份含认证信息的原始 URL。
         let rules = NetworkProxySettings {
@@ -147,9 +115,6 @@ impl DeviceProxy {
             Route::Disabled
         } else if let Some(rule) = self.rules.exclusion_for_host(host)? {
             Route::Excluded(rule)
-        } else if self.default == Route::Unsupported {
-            // 只配置 HTTP(S) 时，之前存过的设备开关不能代替本次直连授权。
-            Route::Unsupported
         } else if !use_proxy {
             Route::Manual
         } else {
@@ -179,9 +144,9 @@ impl DeviceRoute {
         self.host.eq_ignore_ascii_case(host) && self.use_proxy == use_proxy
     }
 
-    pub(super) fn socks(&self) -> Option<&SocksProxy> {
+    pub(super) fn proxy(&self) -> Option<&Proxy> {
         match &self.route {
-            Route::Socks(proxy) => Some(proxy),
+            Route::Proxy(proxy) => Some(proxy),
             _ => None,
         }
     }
@@ -213,21 +178,23 @@ fn system_proxy() -> Result<Route> {
 }
 
 fn select_system_proxy<'a>(values: impl IntoIterator<Item = &'a str>) -> Result<Route> {
-    let mut route = Route::Disabled;
-    for value in values.into_iter().map(str::trim).filter(|s| !s.is_empty()) {
-        // Git 和协议代理优先，但 HTTP(S) 不应挡住后面的 SOCKS。非法配置一律阻止连接。
-        validate_system_proxy(value)?;
-        if matches!(route, Route::Socks(_)) {
-            continue;
+    fn priority(scheme: Scheme) -> u8 {
+        match scheme {
+            Scheme::Socks5 | Scheme::Socks5h => 0,
+            Scheme::Http => 1,
+            Scheme::Https => 2,
         }
-        let (scheme, _) = value.split_once("://").ok_or_else(config_error)?;
-        route = if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-            Route::Unsupported
-        } else {
-            Route::socks(value)?
-        };
     }
-    Ok(route)
+
+    let mut selected: Option<Proxy> = None;
+    for value in values.into_iter().map(str::trim).filter(|s| !s.is_empty()) {
+        // 同类代理保留来源顺序。即使已选到 SOCKS，也要校验后续每个非空配置。
+        let proxy = Proxy::parse(value)?;
+        if selected.as_ref().is_none_or(|old| priority(proxy.scheme) < priority(old.scheme)) {
+            selected = Some(proxy);
+        }
+    }
+    Ok(selected.map_or(Route::Disabled, |proxy| Route::Proxy(Arc::new(proxy))))
 }
 
 #[cfg(test)]

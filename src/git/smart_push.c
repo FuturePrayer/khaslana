@@ -4,6 +4,24 @@
 #include <git2.h>
 #include <git2/sys/transport.h>
 #include <git2/sys/errors.h>
+#include <git2/sys/credential.h>
+
+extern int klado_git_http(git_smart_subtransport **out, git_transport *owner, void *param);
+
+/* 通过原有智能传输回调查找真实仓库的凭据。字符串只借用到调用方释放凭据为止。 */
+int klado_git_userpass(git_credential **out, git_transport *owner, const char *hint,
+                       const char **user, const char **password)
+{
+    git_credential_userpass_plaintext *cred;
+    int rc = git_transport_smart_credentials(out, owner, hint, GIT_CREDENTIAL_USERPASS_PLAINTEXT);
+    if (rc) return rc;
+    if (!*out || (*out)->credtype != GIT_CREDENTIAL_USERPASS_PLAINTEXT)
+        return GIT_EAUTH;
+    cred = (git_credential_userpass_plaintext *)*out;
+    *user = cred->username;
+    *password = cred->password;
+    return 0;
+}
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -213,6 +231,9 @@ static int smart_push(git_transport **out, git_remote *owner, void *payload)
     case 1: create = git_smart_subtransport_git; break;
     case 2: create = git_smart_subtransport_http; def.rpc = 1; break;
     case 3: create = git_smart_subtransport_ssh; break;
+    /* 代理 HTTP 共用同一个子传输，只有 SHA-256 需要包装首包。 */
+    case 4: create = klado_git_http; def.rpc = 1; break;
+    case 5: def.callback = klado_git_http; def.rpc = 1; def.param = NULL; break;
     default: return GIT_EINVALIDSPEC;
     }
     return git_transport_smart(out, owner, &def);

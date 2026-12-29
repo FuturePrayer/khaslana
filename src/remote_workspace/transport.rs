@@ -1,7 +1,9 @@
 //! 设备会话只保留已认证的 SSH 连接，每个操作串行借用它并独占一个信道。
+#[cfg(test)]
+use super::DeviceRouteKind;
 use super::{
-    CommandOutput, DeviceAuth, DeviceProfile, DeviceProxy, DeviceRoute, DeviceRouteKind,
-    DirectoryListing, RemoteExecutor,
+    CommandOutput, DeviceAuth, DeviceProfile, DeviceProxy, DeviceRoute, DirectoryListing,
+    RemoteExecutor,
 };
 use crate::{
     AppStorage, GitError, Result,
@@ -189,13 +191,10 @@ impl SshConnection {
             return Err(error(CANCELLED));
         }
         let route = DeviceProxy::resolve(proxy)?.route(&device.host, device.use_proxy)?;
-        if route.kind() == DeviceRouteKind::Unsupported {
-            return Err(error(ssh_host_trust::UNSUPPORTED_PROXY));
-        }
         Self::connect_with_route(device, secret, &route, trust, cancel, storage)
     }
 
-    /// 调用方须在后台重新核对线路，只有用户明确确认直连时才可传入 Unsupported。
+    /// 调用方须在后台重新核对线路。
     pub fn connect_with_route(
         device: &DeviceProfile,
         secret: &str,

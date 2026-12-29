@@ -70,15 +70,20 @@ fn invalid_exclusions_report_the_original_line_without_echoing_input() {
 
 #[test]
 fn active_proxy_errors_block_requests_even_for_excluded_destinations() {
+    use crate::git::transport::GitRoute;
     let mut settings = with_rules("localhost");
+    let remote = git2::Remote::create_detached("https://localhost/repo").unwrap();
+    let actual = remote.url().unwrap();
     for bad in ["socks5://", "socks5h://host:", "socks5://host:0", "socks5://host:65536", "http://host", "socks5://a b", "socks5://h/foo", "socks5://h/#x", "socks5://h?x", "socks5://u@h", "socks5://:p@h", "socks5://u:%FF@h", "socks5://u:%xx@h", &format!("socks5://u:{}@host", "a".repeat(256))] {
         settings.custom.socks5_proxy = bad.into();
         assert!(settings.proxy_url_for_target("https://localhost").is_err(), "{bad}");
+        assert!(GitRoute::check(&settings, &remote, actual).is_err(), "{bad}");
     }
     settings.mode = NetworkProxyMode::Unavailable;
     assert!(settings.proxy_for_scheme(true).is_err());
     assert!(settings.proxy_url_for_target("http://localhost").is_err());
-    assert!(settings.proxy_options_for_remote(Some("https://localhost")).is_err());
+    let error = GitRoute::check(&settings, &remote, actual).err().unwrap();
+    assert!(error.is_message(messages::PROXY_UNAVAILABLE.key));
 }
 
 #[test]
@@ -179,6 +184,30 @@ fn custom_proxy_selects_proxy_by_remote_protocol() {
         custom.proxy_for_remote(Some("git@example.com:team/repo.git")),
         Some("socks5://127.0.0.1:1080".into())
     );
+}
+
+#[test]
+fn custom_proxy_uses_the_remaining_fields_in_protocol_order() {
+    let mut settings = with_rules("");
+    let http = "http://127.0.0.1:8080";
+    let https = "https://127.0.0.1:8443";
+    let socks = "socks5h://127.0.0.1:1080";
+    let targets = ["http://host.test/", "https://host.test/", "git@host.test:repo"];
+    for ([http_proxy, https_proxy, socks5_proxy], expected) in [
+        (["", https, socks], [socks, https, socks]),
+        ([http, "", socks], [http, http, socks]),
+        ([http, https, ""], [http, https, http]),
+        (["", https, ""], [https, https, https]),
+    ] {
+        settings.custom = CustomProxySettings {
+            http_proxy: http_proxy.into(),
+            https_proxy: https_proxy.into(),
+            socks5_proxy: socks5_proxy.into(),
+        };
+        for (url, proxy) in targets.into_iter().zip(expected) {
+            assert_eq!(settings.proxy_url_for_target(url).unwrap().as_deref(), Some(proxy), "{url}");
+        }
+    }
 }
 
 #[test]

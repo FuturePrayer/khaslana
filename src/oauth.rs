@@ -56,14 +56,14 @@ fn oauth_request(
             return Err(khaslana::GitError::Localized(LocalizedMessage::new(domain_ui_resources::CANCELLED, &[])).into());
         }
         let timeout = Some(Duration::from_secs(20));
-        let agent = http::builder_for_target(settings, url)?
-            .timeout_connect(timeout)
-            .timeout_recv_response(timeout)
-            .timeout_recv_body(timeout)
-            .timeout_send_body(timeout)
-            // GitHub 令牌轮询需解析 HTTP 400 的 pending、slow_down 和过期等状态。
-            .http_status_as_error(target != TOKEN_URL)
-            .build().new_agent();
+        let agent = http::builder_for_target(settings, url)?.build(|config| {
+            config.timeout_connect(timeout)
+                .timeout_recv_response(timeout)
+                .timeout_recv_body(timeout)
+                .timeout_send_body(timeout)
+                // GitHub 令牌轮询需解析 HTTP 400 的 pending、slow_down 和过期等状态。
+                .http_status_as_error(target != TOKEN_URL)
+        });
         Ok(send(&agent, url)?)
     })
 }

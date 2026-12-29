@@ -79,14 +79,18 @@ smallvec = "1"
 # 用于追溯/浏览内容/冲突工作台/diff 全文视图的只读代码着色。
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 thiserror = "2"
-tokio = { version = "1", features = ["rt", "time", "process", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "process", "net", "io-util", "macros"] }
 tokio-socks = "0.5.3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-native-certs = "0.8"
+httparse = "1"
+scoped-tls = "1"
+pollster = "0.4"
 ipnet = "2.12"
 url = "2.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# AI 功能用的轻量同步 HTTP 客户端；后台线程阻塞调用，避免引入 async runtime。
-# socks-proxy 让 OAuth/AI/更新请求跟随用户的 SOCKS5 代理设置，缺失时 SOCKS 代理会静默退化为直连。
+# 应用 HTTP 与 Git Smart HTTP 共用同步客户端。保留 SOCKS 支持，代理握手统一由 tunnel 处理。
 ureq = { version = "3", features = ["json", "socks-proxy"] }
 unicode-segmentation = "1"
 # 代码索引引擎（src/code_index/）：tree-sitter AST 解析 + gitignore 感知目录遍历。

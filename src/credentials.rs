@@ -329,11 +329,12 @@ impl CredentialStore for MemoryCredentialStore {
         let record = if let Some(existing) = index.iter_mut().find(|record| {
             record.scope == credential.scope()
                 && record.kind == credential.kind()
-                && record.host == metadata.host_key
                 && normalize_remote_url(&record.remote_url) == normalize_remote_url(&request.url)
+                && metadata.matches_record_host(record)
                 && record.username == credential.username()
                 && record.key_path.as_deref() == credential.key_path()
         }) {
+            existing.host = metadata.host_key;
             existing.updated_at = now;
             existing.last_used = Some(now);
             if display_name.is_some() {
@@ -688,11 +689,12 @@ impl CredentialStore for KeyringCredentialStore {
         let record = if let Some(existing) = index.records.iter_mut().find(|record| {
             record.scope == credential.scope()
                 && record.kind == credential.kind()
-                && record.host == metadata.host_key
                 && normalize_remote_url(&record.remote_url) == normalize_remote_url(&request.url)
+                && metadata.matches_record_host(record)
                 && record.username == credential.username()
                 && record.key_path.as_deref() == credential.key_path()
         }) {
+            existing.host = metadata.host_key;
             existing.updated_at = now;
             existing.last_used = Some(now);
             if display_name.is_some() {
@@ -967,8 +969,7 @@ pub fn test_credential_connection_with_policy(
     {
         return Err(target_error());
     }
-    let route = crate::git::transport::GitRoute::check(proxy, &remote, &actual)?;
-    let proxy_options = route.probe_options(proxy, &actual)?;
+    let route = crate::git::transport::GitRoute::check(proxy, &remote, &actual)?.for_credential_test(&actual);
     let credential = store
         .credential_for_record(&record.id)?
         .ok_or_else(|| GitError::LocalizedCredential(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::THE_ENCRYPTED_CREDENTIAL_WAS_NOT_FOUND_IN_THE_SYSTEM_CREDENTIAL_MANAGER, &[])))?;
@@ -992,10 +993,16 @@ pub fn test_credential_connection_with_policy(
         };
         credential_for_connection_test(&request, credential.clone(), &mut credential_attempted)
     });
-    // WinHTTP 的凭据回调可能仍提供跳转前的 URL，固定凭据必须在传输层同时禁止跨主机跳转。
-    let result = crate::git::transport::probe_same_host(remote, callbacks, proxy_options, |_| Ok(()));
+    // 固定凭据必须在传输层校验实际来源。仅收到匿名引用公告无法证明所选凭据有效。
+    let result = route.probe_same_host(remote, callbacks, None, |_| Ok(()));
     if target_changed { return Err(target_error()); }
-    result
+    result?;
+    if !credential_attempted {
+        return Err(GitError::LocalizedCredential(crate::ui_i18n::LocalizedMessage::new(
+            domain_ui_resources::CREDENTIAL_NOT_CHALLENGED, &[],
+        )));
+    }
+    Ok(())
 }
 
 fn ssh_username_from_remote_url(url: &str) -> Option<String> {
@@ -1122,6 +1129,19 @@ enum ProtocolFamily {
     Ssh,
 }
 
+impl RemoteMetadata {
+    fn matches_record_host(&self, record: &CredentialRecord) -> bool {
+        match self.protocol_family {
+            ProtocolFamily::Https => record.host == self.host_key,
+            // 旧 SSH 键可能只存了协议别名或 IPv6 的首段，甚至与真实主机名重合。
+            // 必须从原始远端还原身份，解析失败时不能回退到旧键。
+            ProtocolFamily::Ssh => {
+                ssh_host_key(&record.remote_url).is_some_and(|key| key == self.host_key)
+            }
+        }
+    }
+}
+
 fn select_matching_record(
     records: &[CredentialRecord],
     request: &CredentialRequest,
@@ -1133,7 +1153,7 @@ fn select_matching_record(
         .iter()
         .filter(|record| !rejected_record_ids.contains(&record.id))
         .filter(|record| record.kind == kind)
-        .filter(|record| record.host == metadata.host_key)
+        .filter(|record| metadata.matches_record_host(record))
         .filter(|record| match record.scope {
             CredentialScope::RemoteUrl => {
                 normalize_remote_url(&record.remote_url) == normalize_remote_url(&request.url)
@@ -1256,7 +1276,7 @@ pub fn credential_record_matches_remote_url(record: &CredentialRecord, url: &str
     let Some(metadata) = remote_metadata(url) else {
         return false;
     };
-    if record.host != metadata.host_key {
+    if !metadata.matches_record_host(record) {
         return false;
     }
     match record.scope {
@@ -1301,32 +1321,48 @@ fn remote_metadata(url: &str) -> Option<RemoteMetadata> {
         });
     }
 
-    if lower.starts_with("ssh://") {
-        let rest = &trimmed[6..];
-        let authority = rest.split(['/', '?', '#']).next()?.trim();
-        let authority = authority.rsplit('@').next().unwrap_or(authority);
-        if authority.is_empty() {
-            return None;
-        }
-        return Some(RemoteMetadata {
-            host_key: format!("ssh://{}", authority.to_ascii_lowercase()),
-            protocol_family: ProtocolFamily::Ssh,
-        });
-    }
+    Some(RemoteMetadata {
+        host_key: ssh_host_key(trimmed)?,
+        protocol_family: ProtocolFamily::Ssh,
+    })
+}
 
-    if let Some((left, _path)) = trimmed.split_once(':')
-        && !left.contains('/')
-    {
-        let host = left.rsplit('@').next().unwrap_or(left);
-        if !host.is_empty() {
-            return Some(RemoteMetadata {
-                host_key: format!("ssh://{}", host.to_ascii_lowercase()),
-                protocol_family: ProtocolFamily::Ssh,
-            });
-        }
-    }
+fn ssh_host_key(url: &str) -> Option<String> {
+    let endpoint = crate::ssh_host_trust::SshEndpoint::from_url(url).ok().flatten()?;
+    let host = if endpoint.host.contains(':') {
+        format!("[{}]", endpoint.host)
+    } else {
+        endpoint.host
+    };
+    // 默认端口沿用普通 SSH 和 SCP 记录的键，IPv6 的括号区分地址与端口。
+    Some(if endpoint.port == 22 {
+        format!("ssh://{host}")
+    } else {
+        format!("ssh://{host}:{}", endpoint.port)
+    })
+}
 
-    None
+// 只用于显示。查询参数可能包含令牌，也可能区分不同仓库，不能用显示地址匹配凭据。
+pub(crate) fn display_remote_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    format!("{scheme}://{host}{path}")
+}
+
+// 回调 URL 还会进入凭据记录和远端绑定。保留原路径、端口和查询范围，内嵌密码只供传输层使用。
+pub(crate) fn credential_request_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let Some((user_info, host)) = authority.rsplit_once('@') else { return url.to_owned() };
+    if crate::ssh_host_trust::is_ssh_scheme(scheme) {
+        let user = user_info.split(':').next().unwrap_or_default();
+        return format!("{scheme}://{user}@{host}{path}");
+    }
+    format!("{scheme}://{host}{path}")
 }
 
 pub fn normalize_remote_url(url: &str) -> String {

@@ -376,16 +376,15 @@ impl ChatClient {
             AiProxy::Fixed(url) => http::agent_builder(url.as_deref())?,
         };
         let timeout = Duration::from_secs(self.settings.request_timeout_secs.max(1));
-        let builder = if stream {
+        Ok(if stream {
             // 流式只限制读空闲时间，长输出只要持续有数据就不算超时。
-            builder.timeout_connect(Some(Duration::from_secs(30))).timeout_recv_body(Some(timeout))
+            builder.build(|config| config.timeout_connect(Some(Duration::from_secs(30))).timeout_recv_body(Some(timeout)))
         } else {
             // 同源跳转与原请求共用整体超时，不能每跳重新计时。
             let remaining = timeout.checked_sub(started.elapsed()).filter(|d| !d.is_zero())
                 .ok_or(ureq::Error::Timeout(ureq::Timeout::Global))?;
-            builder.timeout_global(Some(remaining))
-        };
-        Ok(builder.build().new_agent())
+            builder.build(|config| config.timeout_global(Some(remaining)))
+        })
     }
 }
 
@@ -761,7 +760,7 @@ pub fn agent_request_error(err: ureq::Error) -> GitError {
                 "AI endpoint returned HTTP {code}; it may not support tools. Select a provider/model supporting tool calls in AI settings. Original error: {err}", "code" => code, "err" => err),
         };
     }
-    ai_error!("ai.http.failed", "AI 请求失败：{err}", "AI request failed: {err}", "err" => err)
+    ai_error!("ai.http.failed", "AI 请求失败：{err}", "AI request failed: {err}", "err" => http::safe_error(&err))
 }
 
 #[cfg(test)]
